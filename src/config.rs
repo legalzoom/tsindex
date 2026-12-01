@@ -209,11 +209,35 @@ impl TsIndexConfig {
                 return Err(error).with_context(|| format!("failed to write {}", path.display()));
             }
         };
-        let existing_permissions = match fs::metadata(&target) {
-            Ok(meta) if meta.is_dir() => {
-                anyhow::bail!("failed to write {}: target is a directory", path.display());
+        let mut existing = fs::OpenOptions::new();
+        // Opening without truncation checks the caller's actual write access,
+        // including ACLs, before rename can replace a read-only catalog.
+        existing.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            existing.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        let existing_permissions = match existing.open(&target) {
+            Ok(file) => {
+                let meta = file.metadata()?;
+                anyhow::ensure!(
+                    meta.is_file(),
+                    "config is not a regular file: {}",
+                    path.display()
+                );
+                #[cfg(unix)]
+                let links = std::os::unix::fs::MetadataExt::nlink(&meta);
+                #[cfg(windows)]
+                let links = winapi_util::file::information(&file)?.number_of_links();
+                #[cfg(any(unix, windows))]
+                anyhow::ensure!(
+                    links <= 1,
+                    "cannot atomically update hard-linked config {}; use symlinks to one shared config",
+                    target.display()
+                );
+                Some(meta.permissions())
             }
-            Ok(meta) => Some(meta.permissions()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(error).with_context(|| format!("failed to write {}", path.display()));
@@ -346,6 +370,48 @@ mod tests {
             leftovers.is_empty(),
             "unexpected temporary config files left behind: {leftovers:?}"
         );
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn config_write_preserves_hard_linked_catalogs() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut config = TsIndexConfig::default();
+        let path = config.write(directory.path())?;
+        let alias = directory.path().join("shared.toml");
+        fs::hard_link(&path, &alias)?;
+        let before = fs::read(&path)?;
+        config.root.path = "changed".into();
+        let error = config.write(directory.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("hard-linked config"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&path)?, before);
+        assert_eq!(fs::read(&alias)?, before);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_write_honors_existing_write_access_in_writable_directory() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir()?;
+        let mut config = TsIndexConfig::default();
+        let path = config.write(directory.path())?;
+        let before = fs::read(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+        // Privileged test runners can legitimately open mode-0444 files for
+        // writing. Check the kernel's access decision for the effective user.
+        if fs::OpenOptions::new().write(true).open(&path).is_err() {
+            config.root.path = "changed".into();
+            let error = config.write(directory.path()).unwrap_err();
+            let io_error = error.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(io_error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read(path)?, before);
+        }
         Ok(())
     }
 

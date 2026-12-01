@@ -274,16 +274,23 @@ impl Runtimes {
         self.resolve_with_primary_refresh(repo, false)
     }
 
+    fn primary_for_request(&self, refresh: bool) -> Result<Runtime> {
+        let mut runtime = self.primary.clone();
+        if refresh {
+            runtime.read_publication = crate::maintenance::prepare_indexed_primary(&runtime)?;
+        } else {
+            crate::maintenance::prepare_live_query(&mut runtime);
+        }
+        Ok(runtime)
+    }
+
     fn resolve_with_primary_refresh(
         &self,
         repo: Option<&str>,
         refresh_primary: bool,
     ) -> Result<(Runtime, Option<String>)> {
         let Some(repo) = repo else {
-            if refresh_primary {
-                crate::maintenance::refresh_if_managed(&self.primary)?;
-            }
-            return Ok((self.primary.clone(), None));
+            return Ok((self.primary_for_request(refresh_primary)?, None));
         };
         let absolute = Path::new(repo).is_absolute().then(|| {
             Path::new(repo)
@@ -332,10 +339,10 @@ impl Runtimes {
         {
             // Named or absolute primary selectors use the same maintenance
             // policy as an omitted selector; aliases must preserve live reads.
-            if refresh_primary {
-                crate::maintenance::refresh_if_managed(&self.primary)?;
-            }
-            return Ok((self.primary.clone(), Some(workspace.name)));
+            return Ok((
+                self.primary_for_request(refresh_primary)?,
+                Some(workspace.name),
+            ));
         }
         let state = {
             let mut cache = self.worktrees.lock().unwrap_or_else(|p| p.into_inner());
@@ -348,6 +355,13 @@ impl Runtimes {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut entry = state.entry.lock().unwrap_or_else(|p| p.into_inner());
         let primary_refresh = Duration::from_millis(self.primary.config.server.worktree_refresh_ms);
+        // The caller's freshness budget applies both to this memo and to any
+        // other process's durable marker consulted during checkout preparation.
+        let refresh_interval = move |runtime: &Runtime| {
+            primary_refresh.min(Duration::from_millis(
+                runtime.config.server.worktree_refresh_ms,
+            ))
+        };
         // A different owner can publish this shared DB during our warm
         // interval. Check the live generation without relying on the marker
         // still being present, and cap reuse by the linked checkout's interval.
@@ -357,10 +371,7 @@ impl Runtimes {
                 .as_ref()
                 .zip(entry.runtime.as_ref())
                 .is_some_and(|(completed, runtime)| {
-                    let refresh = primary_refresh.min(Duration::from_millis(
-                        runtime.config.server.worktree_refresh_ms,
-                    ));
-                    completed.is_current(runtime, refresh)
+                    completed.is_current(runtime, refresh_interval(runtime))
                 })
         {
             let mut config = self.primary.config.clone();
@@ -399,7 +410,10 @@ impl Runtimes {
                             // settings so a long-lived owner observes edits.
                             let runtime =
                                 open_checkout(&checkout, &config, languages)?.with_jobs(jobs);
-                            let refreshed = crate::maintenance::reconcile(&runtime)?;
+                            let refreshed = crate::maintenance::reconcile(
+                                &runtime,
+                                refresh_interval(&runtime),
+                            )?;
                             Ok((runtime, refreshed))
                         },
                     ))
@@ -459,7 +473,8 @@ impl Runtimes {
             }
             bail!("{error:#}");
         }
-        let runtime = entry.runtime.as_ref().unwrap().clone();
+        let mut runtime = entry.runtime.as_ref().unwrap().clone();
+        runtime.read_publication = Some(entry.refreshed.as_ref().unwrap().require_publication()?);
         let repo = runtime
             .workspaces()?
             .into_iter()

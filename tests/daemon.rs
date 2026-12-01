@@ -624,6 +624,15 @@ fn warm_linked_checkout_reconciles_after_another_owner_publishes() -> Result<()>
 
 #[test]
 fn warm_linked_checkout_honors_linked_refresh_interval() -> Result<()> {
+    check_warm_linked_refresh(60_000, 250)
+}
+
+#[test]
+fn warm_linked_checkout_honors_primary_refresh_interval() -> Result<()> {
+    check_warm_linked_refresh(250, 60_000)
+}
+
+fn check_warm_linked_refresh(primary_ms: u64, linked_ms: u64) -> Result<()> {
     let daemon = common::TestDaemon::start_with_env(&[("TSINDEX_RUNTIME_IDLE_SECS", "60")])?;
     let fixture = tempdir_in("/tmp")?;
     let main = fixture.path().join("main");
@@ -637,11 +646,11 @@ fn warm_linked_checkout_honors_linked_refresh_interval() -> Result<()> {
     build_fixture(&main, "main.py", "def main_symbol():\n    return 1\n")?;
 
     let mut primary_cfg = TsIndexConfig::load(&main)?;
-    primary_cfg.server.worktree_refresh_ms = 60_000;
+    primary_cfg.server.worktree_refresh_ms = primary_ms;
     primary_cfg.write(&main)?;
 
     let mut linked_cfg = TsIndexConfig::load(&linked)?;
-    linked_cfg.server.worktree_refresh_ms = 250;
+    linked_cfg.server.worktree_refresh_ms = linked_ms;
     linked_cfg.write(&linked)?;
 
     let mut first = McpSession::connect(&daemon.socket, &main, "warm-first")?;

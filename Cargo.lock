@@ -1110,6 +1110,7 @@ dependencies = [
  "notify",
  "rayon",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

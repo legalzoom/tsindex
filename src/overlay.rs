@@ -183,10 +183,7 @@ pub(crate) fn prepare(checkout: &Checkout, runtime: &Runtime) -> Result<()> {
     // First-use preparation and every build share this lease. A competing
     // opener can observe an unready database, but cannot build it while its
     // creator is still adding the overlay metadata and private table names.
-    let _lease = crate::maintenance::FileLease::acquire(
-        crate::maintenance::writer_lease_path(&runtime.db_path),
-        Duration::from_secs(30),
-    )?;
+    let _lease = runtime.acquire_writer()?;
     if runtime.db_path.exists() {
         return Ok(());
     }

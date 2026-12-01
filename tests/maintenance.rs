@@ -1229,6 +1229,59 @@ fn symlinked_db_paths_coalesce_maintenance_sidecars_and_keep_legacy_writer_lease
 
 #[cfg(unix)]
 #[test]
+fn aliased_database_publications_obey_canonical_and_legacy_writer_leases() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let (_dir, root) = fixture()?;
+    let db_dir = tempfile::tempdir()?;
+    let real_dir = db_dir.path().join("real");
+    fs::create_dir(&real_dir)?;
+    let db = real_dir.join("index.db");
+    let link = db_dir.path().join("alias.db");
+    symlink(&db, &link)?; // Initially dangling.
+    let dir_link = db_dir.path().join("directory-alias");
+    symlink(&real_dir, &dir_link)?;
+    let parent_alias = dir_link.join("index.db");
+    let target_lock = maintenance::writer_lease_path(&db);
+    let legacy_lock = maintenance::writer_lease_path(&link);
+    for (path, lock, targeted) in [
+        (&link, &target_lock, false),
+        (&link, &legacy_lock, false),
+        (&link, &target_lock, true),
+        (&parent_alias, &target_lock, false),
+    ] {
+        let runtime = Runtime::new(root.clone(), path.clone(), TsIndexConfig::default(), vec![]);
+        let held = maintenance::FileLease::acquire(lock, Duration::from_secs(1))?;
+        std::thread::scope(|scope| -> Result<()> {
+            let (done, completion) = std::sync::mpsc::channel();
+            let change = root.join("a.py");
+            let writer = scope.spawn(move || {
+                let result = if targeted {
+                    runtime.update_paths(&[change])
+                } else {
+                    runtime.build(true, None)
+                };
+                let _ = done.send(());
+                result
+            });
+            let bypassed = completion.recv_timeout(Duration::from_millis(100)).is_ok();
+            drop(held);
+            writer.join().unwrap()?;
+            assert!(!bypassed, "writer using {path:?} bypassed {lock:?}");
+            Ok(())
+        })?;
+    }
+
+    // Distinct lock names may already share the same inode. Acquiring both
+    // open file descriptions would make a lone writer wait for itself.
+    fs::remove_file(&legacy_lock)?;
+    fs::hard_link(&target_lock, &legacy_lock)?;
+    Runtime::new(root, link, TsIndexConfig::default(), vec![]).build(true, None)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn global_git_excludes_scope_watcher_leases_and_freshness_markers() -> Result<()> {
     let (_dir, root) = fixture()?;
     fs::write(root.join("secret.py"), "def secret_fn():\n    return 9\n")?;

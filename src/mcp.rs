@@ -922,8 +922,8 @@ impl std::error::Error for InvalidParams {}
 /// Deserialize tool arguments, tagging failures as [`InvalidParams`]. Only the
 /// parse is tagged — a later `to_value` serialization fault is a genuine
 /// server error and must keep its internal-error code.
-fn tool_args<T: DeserializeOwned>(arguments: Value) -> Result<T> {
-    serde_json::from_value(arguments).map_err(|error| InvalidParams(error.to_string()).into())
+fn tool_args<T: DeserializeOwned>(arguments: &Value) -> Result<T> {
+    T::deserialize(arguments).map_err(|error| InvalidParams(error.to_string()).into())
 }
 
 /// True when the failure was the caller's fault (bad arguments).
@@ -966,29 +966,36 @@ fn call_tool<R: ToolResolver + ?Sized>(
     mut arguments: Value,
     writable: bool,
 ) -> Result<Value> {
-    let repo = match arguments.get("repo") {
+    let selector = match arguments.get("repo") {
         None | Some(Value::Null) => None,
-        Some(Value::String(repo)) => Some(repo.as_str()),
+        Some(Value::String(repo)) => Some(repo.clone()),
         Some(_) => return Err(InvalidParams("repo must be a string".into()).into()),
     };
-    // Live primary queries must reach their unready-index fallback without
-    // waiting for a full refresh of unrelated sources. Indexed and editing
-    // tools still establish freshness through the ordinary resolver.
-    let PreparedTool {
-        runtime,
-        repo,
-        aliases,
-    } = runtimes.prepare(repo, name == "query")?;
-    if let Some(repo) = repo {
-        arguments["repo"] = Value::String(repo);
+    // Two sessions may repeatedly publish opposite policies to one database.
+    // Retry only a publication conflict; edits must execute at most once.
+    const MAX_ATTEMPTS: usize = 4;
+    for _ in 0..MAX_ATTEMPTS {
+        let mut attempt = || -> Result<Value> {
+            let prepared = runtimes.prepare(selector.as_deref(), name == "query")?;
+            if let Some(repo) = prepared.repo {
+                arguments["repo"] = Value::String(repo);
+            }
+            let mut result = dispatch_tool(&prepared.runtime, name, &arguments, writable)?;
+            if !prepared.aliases.is_empty() {
+                rewrite_repo_names(&mut result, &prepared.aliases);
+            }
+            Ok(result)
+        };
+        match attempt() {
+            Err(e)
+                if name != "replace_symbol" && e.is::<crate::maintenance::PublicationChanged>() =>
+            {
+                continue;
+            }
+            result => return result,
+        }
     }
-    let mut result = dispatch_tool(&runtime, name, arguments, writable)?;
-    // Keep returned repo identifiers usable as inputs even when a basename
-    // collision disambiguates an existing index's stored repo name.
-    if !aliases.is_empty() {
-        rewrite_repo_names(&mut result, &aliases);
-    }
-    Ok(result)
+    Err(crate::maintenance::PublicationChanged.into())
 }
 
 fn rewrite_repo_names(value: &mut Value, aliases: &std::collections::HashMap<String, String>) {
@@ -1012,7 +1019,12 @@ fn rewrite_repo_names(value: &mut Value, aliases: &std::collections::HashMap<Str
     }
 }
 
-fn dispatch_tool(runtime: &Runtime, name: &str, arguments: Value, writable: bool) -> Result<Value> {
+fn dispatch_tool(
+    runtime: &Runtime,
+    name: &str,
+    arguments: &Value,
+    writable: bool,
+) -> Result<Value> {
     let result = match name {
         "get_symbol" => {
             let args: GetSymbolArgs = tool_args(arguments)?;

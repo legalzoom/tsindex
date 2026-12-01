@@ -288,7 +288,8 @@ Unused worktrees get no index or watcher. Additional worktrees refresh on
 demand at most once every `worktree_refresh_ms` (default 2000 ms); requests wait
 up to 30 seconds for a refresh and can retry if it is still running. Compatible
 processes reuse successful refresh markers within that interval, preserving the
-original refresh age.
+original refresh age. A linked checkout uses the shorter of the primary and
+linked refresh intervals for both warm lookups and shared markers.
 
 Only changed extraction is parsed, but overlay reconciliation checks content
 hashes across the complete logical checkout, including unchanged scans. This
@@ -598,7 +599,12 @@ Over the MCP/stdio transport it also exposes one write tool:
   (e.g. `"K2.dup"`, as returned by `get_symbol`) or `row` (1-based start
   row) to pick one; the ambiguity error lists both for each candidate.
   The write goes through a temp file and `rename`, so a crash mid-write
-  cannot truncate the source. `new_range` is omitted when the named symbol
+  cannot truncate the source. Concurrent tsindex edits to the same source
+  serialize even when clients index it through different catalogs or databases.
+  Unix edits require advisory locking on the source filesystem. If it cannot
+  grant the lock, the edit fails before publication. Other platforms keep a
+  persistent `.tsindex-source-edit.lock` in each directory edited by tsindex.
+  `new_range` is omitted when the named symbol
   no longer exists after the edit (empty body, rename). This removes the need to quote the
   old code just to anchor a whole-symbol replacement. Unlike the built-in
   editor — which requires reading a file before editing it — `replace_symbol`

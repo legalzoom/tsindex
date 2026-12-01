@@ -93,6 +93,7 @@ pub fn run_mcp_proxy(args: McpProxyArgs) -> Result<()> {
         client_version: env!("CARGO_PKG_VERSION").to_string(),
         root,
         caller_dir,
+        git_ignore: super::GitIgnoreEnvironment::current()?,
         db,
         languages: args.languages,
         no_refresh: args.no_refresh,

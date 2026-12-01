@@ -155,7 +155,6 @@ struct SessionHandle {
     outcome_wake: UnixStream,
     watcher_registered: AtomicBool,
     forced_stop: AtomicBool,
-    replies_expected: AtomicU64,
     stop_reason: Mutex<Option<String>>,
     stderr_lines: Mutex<VecDeque<String>>,
 }
@@ -265,7 +264,15 @@ fn descriptor_admission(requested: usize) -> io::Result<(usize, usize)> {
     Ok((sessions, pending))
 }
 
+// Only the manual supervisor that owns the listener can offer it to an installer.
+enum InstallHandoff {
+    Unavailable,
+    Available,
+    Requested(UnixStream),
+}
+
 struct DaemonCore {
+    install_handoff: Mutex<InstallHandoff>,
     paths: DaemonPaths,
     worker_executable: std::path::PathBuf,
     worker_groups: bool,
@@ -320,6 +327,7 @@ impl DaemonCore {
             total_sessions_started: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             wake_writer: Mutex::new(wake_writer),
+            install_handoff: Mutex::new(InstallHandoff::Unavailable),
             sweep_cv: Condvar::new(),
             sweep_lock: Mutex::new(()),
             active_sessions: Mutex::new(HashMap::new()),
@@ -335,10 +343,14 @@ impl DaemonCore {
 
     fn request_shutdown(&self) {
         if !self.shutdown.swap(true, Ordering::AcqRel) {
-            if let Ok(mut writer) = self.wake_writer.lock() {
-                let _ = writer.write_all(&[1]);
-            }
+            self.wake_accept();
             self.sweep_cv.notify_all();
+        }
+    }
+
+    fn wake_accept(&self) {
+        if let Ok(mut writer) = self.wake_writer.lock() {
+            let _ = writer.write_all(&[1]);
         }
     }
 
@@ -663,21 +675,19 @@ pub(crate) fn prepare_metadata_dir(paths: &DaemonPaths) -> Result<()> {
     Ok(())
 }
 
-/// Run in the foreground, optionally requiring a manager-owned listener.
-pub fn run_orchestrator(paths: DaemonPaths, require_activation: bool) -> Result<()> {
+// Drop the listener and its owned names before releasing the instance lease.
+struct BoundEndpoint {
+    listener: UnixListener,
+    _cleanup: SocketCleanupGuard,
+    _lease: FileLease,
+}
+
+fn bind_endpoint(paths: &DaemonPaths, inherited: Option<UnixListener>) -> Result<BoundEndpoint> {
     ensure_private_dir(paths.socket_dir()?)?;
-    prepare_metadata_dir(&paths)?;
-    let _instance_lease = FileLease::try_acquire(&paths.lock_path)?
+    prepare_metadata_dir(paths)?;
+    let lease = FileLease::try_acquire(&paths.lock_path)?
         .context("tsindex orchestrator daemon is already running")?;
-    let inherited = crate::daemon::activation::inherited_listener(&paths)?;
-    if require_activation && inherited.is_none() {
-        bail!("service manager did not supply the required listening socket");
-    }
     let managed = inherited.is_some();
-    #[cfg(target_os = "linux")]
-    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
-        return Err(io::Error::last_os_error()).context("failed to enable descendant reaping");
-    }
     let listener = match inherited {
         Some(listener) => listener,
         None => {
@@ -724,15 +734,41 @@ pub fn run_orchestrator(paths: DaemonPaths, require_activation: bool) -> Result<
         socket: (!managed).then(|| (paths.socket_path.clone(), meta.dev(), meta.ino())),
         state: None,
     };
-    write_state_file(&paths)?;
+    write_state_file(paths)?;
     let state_meta = fs::symlink_metadata(&paths.state_path)?;
     cleanup.state = Some((paths.state_path.clone(), state_meta.dev(), state_meta.ino()));
+    Ok(BoundEndpoint {
+        listener,
+        _cleanup: cleanup,
+        _lease: lease,
+    })
+}
+
+/// Run in the foreground, optionally requiring a manager-owned listener.
+pub fn run_orchestrator(paths: DaemonPaths, require_activation: bool) -> Result<()> {
+    let inherited = crate::daemon::activation::inherited_listener(&paths)?;
+    let managed = inherited.is_some();
+    if require_activation && !managed {
+        bail!("service manager did not supply the required listening socket");
+    }
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error()).context("failed to enable descendant reaping");
+    }
+    let mut endpoint = Some(bind_endpoint(&paths, inherited)?);
     let (wake_reader, wake_writer) = UnixStream::pair()?;
     let _signal_guard = SignalGuard::install(wake_writer.try_clone()?)?;
     // launchd cleans its job process group on death. Managed macOS workers
     // must stay in that group so they retain this last-resort containment.
     let worker_groups = !(cfg!(target_os = "macos") && managed);
-    let core = Arc::new(DaemonCore::new(paths.clone(), wake_writer, worker_groups)?);
+    let mut core = DaemonCore::new(paths.clone(), wake_writer, worker_groups)?;
+    if !managed {
+        *core
+            .install_handoff
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = InstallHandoff::Available;
+    }
+    let core = Arc::new(core);
     let sweeper = spawn_owner_sweeper(Arc::clone(&core))?;
     eprintln!(
         "tsindex daemon listening on {} (pid {}, version {})",
@@ -740,7 +776,47 @@ pub fn run_orchestrator(paths: DaemonPaths, require_activation: bool) -> Result<
         std::process::id(),
         env!("CARGO_PKG_VERSION")
     );
-    let result = accept_loop(&listener, &wake_reader, &core);
+    let result = (|| -> Result<()> {
+        loop {
+            accept_loop(
+                &endpoint
+                    .as_ref()
+                    .context("missing daemon endpoint")?
+                    .listener,
+                &wake_reader,
+                &core,
+            )?;
+            if core.is_shutting_down() {
+                return Ok(());
+            }
+            let handoff = std::mem::replace(
+                &mut *core
+                    .install_handoff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+                InstallHandoff::Unavailable,
+            );
+            let InstallHandoff::Requested(mut installer) = handoff else {
+                return Ok(());
+            };
+            // Release just the endpoint. Existing session streams and index owners stay
+            // in this process and retain its filesystem authority throughout rollback.
+            drop(endpoint.take());
+            let mut wake = &wake_reader;
+            wake.read_exact(&mut [0u8])?;
+            if install_committed(&mut installer, &core) || core.is_shutting_down() {
+                return Ok(());
+            }
+            endpoint = recover_manual_endpoint(&paths, &core)?;
+            if endpoint.is_none() {
+                return Ok(());
+            }
+            *core
+                .install_handoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = InstallHandoff::Available;
+        }
+    })();
     // Every exit path performs cleanup, including poll/accept errors.
     core.request_shutdown();
     core.kill_all("daemon_shutdown");
@@ -749,6 +825,61 @@ pub fn run_orchestrator(paths: DaemonPaths, require_activation: bool) -> Result<
     core.runtimes.stop();
     eprintln!("tsindex daemon stopped (pid {})", std::process::id());
     result
+}
+
+// A slow manager can be installing a replacement while holding the lease. Only
+// the live transaction, its disconnect, or supervisor shutdown decides the handoff.
+// Exec'd manager processes cannot inherit this close-on-exec control stream.
+fn install_committed(installer: &mut UnixStream, core: &DaemonCore) -> bool {
+    if write_json_line(installer, &DaemonResponse::EndpointReleased).is_err()
+        || installer
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .is_err()
+    {
+        return false;
+    }
+    let mut decision = [0u8];
+    while !core.is_shutting_down() {
+        match installer.read(&mut decision) {
+            Ok(1) => return decision[0] == super::COMMIT_INSTALL_HANDOFF,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn recover_manual_endpoint(
+    paths: &DaemonPaths,
+    core: &DaemonCore,
+) -> Result<Option<BoundEndpoint>> {
+    // An interrupted installer can leave a provisional service releasing the
+    // lease. Preserve all live sessions while it exits or proves it is ready.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !core.is_shutting_down() {
+        match bind_endpoint(paths, None) {
+            Ok(endpoint) => return Ok(Some(endpoint)),
+            Err(error) if Instant::now() >= deadline => {
+                if let Ok(Some(replacement)) = super::service::probe_daemon(paths)
+                    && replacement.daemon_pid != std::process::id()
+                {
+                    return Ok(None);
+                }
+                return Err(error).context("failed to resume manual daemon after installation");
+            }
+            Err(_) => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    Ok(None)
 }
 
 fn write_state_file(paths: &DaemonPaths) -> Result<()> {
@@ -830,7 +961,8 @@ fn accept_loop(
             break;
         }
         if fds[0].revents != 0 {
-            loop {
+            // Re-poll the control wake descriptor even under a replenished backlog.
+            for _ in 0..MAX_PENDING_CONNECTIONS {
                 // A replenished backlog must not postpone shutdown until the
                 // listener happens to become empty.
                 if core.is_shutting_down() {
@@ -1091,6 +1223,26 @@ fn handle_connection(
             };
             write_json_line(&mut writer, &response)?;
         }
+        DaemonRequest::PrepareInstall { daemon_pid } => {
+            let mut handoff = core
+                .install_handoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if daemon_pid == std::process::id()
+                && matches!(*handoff, InstallHandoff::Available)
+                && !core.is_shutting_down()
+            {
+                *handoff = InstallHandoff::Requested(writer);
+                core.wake_accept();
+            } else {
+                write_json_line(
+                    &mut writer,
+                    &DaemonResponse::Error {
+                        error: "daemon cannot release this endpoint for installation".into(),
+                    },
+                )?;
+            }
+        }
         DaemonRequest::Shutdown => {
             write_json_line(&mut writer, &DaemonResponse::Stopping)?;
             core.request_shutdown();
@@ -1210,7 +1362,6 @@ fn handle_start_session(
             outcome_wake,
             watcher_registered: AtomicBool::new(false),
             forced_stop: AtomicBool::new(false),
-            replies_expected: AtomicU64::new(0),
             stop_reason: Mutex::new(None),
             stderr_lines: Mutex::new(VecDeque::new()),
         });
@@ -1379,28 +1530,19 @@ fn run_session(
     drop(child.stdout.take());
     drop(child.stderr.take());
     let status = reap_worker(&mut child, core.worker_groups);
-    let replies_sent = handle
-        .info
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .responses_sent;
-    let pending_replies = handle.replies_expected.load(Ordering::Relaxed) > replies_sent;
-    let abandoned_lanes = status
-        .as_ref()
-        .is_ok_and(|status| status.code() == Some(super::runtime::ABANDONED_LANE_EXIT));
-    if let Some(runtime) = &startup.runtime
-        && (pending_replies
-            || abandoned_lanes
-            || !status.as_ref().is_ok_and(|status| status.success()))
+    if let Some((runtime, session)) = &startup.runtime
+        && !core.is_shutting_down()
+        && (status
+            .as_ref()
+            .is_ok_and(|s| s.code() == Some(super::runtime::LOOKUP_TIMEOUT_EXIT))
+            || runtime.end_session(*session).unwrap_or(true))
     {
-        // A killed, failed, or lane-abandoning worker can leave blocked lookup
-        // lanes behind. Isolate new admissions while existing peers keep theirs.
+        // Retire only when the intake failed or this worker's owner-side
+        // prepare is still running. Existing peers retain their leases.
         core.runtimes.retire(runtime);
     }
     let status_note = match status {
-        Ok(status) if !status.success() && !abandoned_lanes => {
-            Some(format!("worker_status_{status}"))
-        }
+        Ok(status) if !status.success() => Some(format!("worker_status_{status}")),
         Ok(_) => None,
         Err(error) => Some(format!("worker_wait_failed: {error}")),
     };
@@ -1434,6 +1576,7 @@ fn spawn_worker(
     request: &StartSessionRequest,
 ) -> Result<Child> {
     let mut cmd = Command::new(executable);
+    request.git_ignore.apply(&mut cmd)?;
     super::runtime::add_settings(
         &mut cmd,
         &request.root,
@@ -1744,7 +1887,7 @@ struct WorkerStartup {
     // The fresh private socket has room for exactly this one descriptor
     // handoff. Dropping the daemon's endpoint completes the first phase.
     bootstrap: Option<UnixStream>,
-    runtime: Option<super::runtime::RuntimeLease>,
+    runtime: Option<(super::runtime::RuntimeLease, [u8; 16])>,
 }
 
 impl WorkerStartup {
@@ -1773,7 +1916,7 @@ impl WorkerStartup {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .runtime_pid = Some(runtime.pid);
-        self.runtime = Some(runtime);
+        self.runtime = Some((runtime, request.session));
         Ok(())
     }
 }
@@ -1845,7 +1988,7 @@ fn supervise_session(
             if ready.protocol != PROTOCOL_VERSION {
                 bail!("worker protocol differs from daemon; run `tsindex daemon restart`");
             }
-            if let Some(runtime) = &startup.runtime {
+            if let Some((runtime, _)) = &startup.runtime {
                 runtime.mark_ready();
             }
             ready_bytes.drain(..=end);
@@ -2079,13 +2222,6 @@ fn observe_client_message(handle: &SessionHandle, raw: &[u8]) {
         .as_ref()
         .and_then(|value| value.get("method"))
         .and_then(Value::as_str);
-    // The stdio worker emits one response per frame (including parse errors),
-    // except for empty lines and the initialized notification.
-    if method != Some("notifications/initialized")
-        && !std::str::from_utf8(raw).is_ok_and(|line| line.trim().is_empty())
-    {
-        handle.replies_expected.fetch_add(1, Ordering::Relaxed);
-    }
     let mut info = handle.info.lock().unwrap_or_else(|e| e.into_inner());
     info.requests_received += 1;
     info.last_activity_at = now;
@@ -2362,6 +2498,7 @@ mod tests {
             client_version: env!("CARGO_PKG_VERSION").into(),
             root: root.to_path_buf(),
             caller_dir: None,
+            git_ignore: Default::default(),
             db: None,
             languages: Vec::new(),
             no_refresh: true,
@@ -2401,7 +2538,6 @@ mod tests {
             outcome_wake,
             watcher_registered: AtomicBool::new(false),
             forced_stop: AtomicBool::new(false),
-            replies_expected: AtomicU64::new(0),
             stop_reason: Mutex::new(None),
             stderr_lines: Mutex::new(VecDeque::new()),
         })
@@ -2849,7 +2985,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let helper = dir.path().join("worker");
         let key = super::super::runtime::RuntimeKey::resolve(dir.path(), None, &[], true, None)?;
-        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "runtime_key": key});
+        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "runtime_key": key, "session":([0u8;16])});
         let ready = serde_json::json!({ "protocol": PROTOCOL_VERSION, "version": env!("CARGO_PKG_VERSION") });
         fs::write(
             &helper,

@@ -456,8 +456,10 @@ orchestrator on demand. It uses launchd on macOS and a systemd user socket on
 Linux. The orchestrator starts with no index or watcher. The first connection
 opens an indexing process that owns the checkout's watcher, refresh
 coordination, and warm linked-checkout cache. Other connections with the same
-checkout, database selection, language filters, refresh mode, and effective
-configuration reuse that process. Different checkouts get separate index owners.
+checkout, working directory, Git ignore locations, database selection, language
+filters, refresh mode, and effective configuration reuse that process. Trusted
+clients can use their own `HOME` and `XDG_CONFIG_HOME` for global Git excludes.
+The service retains its configured tsindex data directory.
 
 Each connection has its own MCP worker, request IDs, pending edits, output, and
 exit status. Killing or closing one session leaves its peers usable. During
@@ -472,10 +474,20 @@ The owner acknowledges a new connection through an independent intake loop,
 then serves its lookups in order. A timeout after acceptance drops that lookup
 connection while the session and index owner continue. Its unfinished work
 still occupies that session's lookup capacity until it returns. Other sessions
-can continue using their own connections. An owner that fails to acknowledge a
-new connection is retired for future attachments while existing peers retain
-their generation. If an owner has never served a session after four minutes,
-the next attachment starts a new generation. Existing attempts can finish.
+can continue using their own connections. When a worker exits, the owner
+releases its idle connections. An unfinished owner lookup or an unresponsive
+intake moves new clients to a fresh owner. Under heavy load, an owner that
+misses the bounded teardown probe can also be replaced. Existing peers keep
+their generation. Disconnecting during checkout initialization or a
+worker-local edit leaves its healthy owner available to the next client. If an
+owner has never served a session after four minutes, the next attachment starts
+a new generation. Existing attempts can finish.
+
+Clients with different ignore settings can use the same database. Each indexed
+read checks its prepared publication inside its own SQLite read transaction.
+If another client publishes first, the read retries up to four attempts. A
+persistent conflict reports an error and the clients can select separate
+database paths. A live query can walk the checkout using its own ignore rules.
 
 After the last session closes, the daemon keeps the index warm for 60 seconds
 and retains at most four idle index owners. Set `TSINDEX_RUNTIME_IDLE_SECS` in
@@ -529,6 +541,12 @@ can configure lingering for that user. [systemd loginctl manual][linger]
 
 Run service lifecycle commands in the manager's PID namespace with access to
 its user service domain. For a manual daemon, use the launcher's PID namespace.
+During installation a compatible manual daemon temporarily releases its
+listener and keeps serving existing sessions. Successful activation ends those
+sessions. If activation fails, the original daemon reclaims its endpoint with
+its original sessions, environment and confinement. For a manual daemon
+predating this handoff, install at a separate socket or stop it explicitly
+before installing at the same path.
 A trusted MCP client in another Linux PID namespace can use
 `serve --mcp --via-daemon` when its harness grants access to the socket.
 

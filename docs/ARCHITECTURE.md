@@ -251,6 +251,15 @@ and checking its filesystem entries. Sidecars use a namespace reserved for the
 complete socket filename. Directory validation checks ownership and private
 permissions before either side connects or creates runtime files.
 
+During manual-to-managed installation the installer holds a control connection
+to the original supervisor. That process releases its socket and instance
+lease while existing sessions and warm index owners keep running. The
+installer commits after the replacement answers Ping. Failed activation or an
+installer disconnect lets the same supervisor reclaim its listener. Recovery
+waits briefly for a provisional service to release the lease and checks for a
+healthy replacement before yielding. An older manual daemon without handoff
+support can be stopped explicitly or served on a separate socket.
+
 The orchestrator starts without opening databases or registering watchers.
 A trusted session receives an MCP worker and a lease on a shared index owner.
 Startup has two stages. First, the cancellable session worker canonicalizes the
@@ -268,8 +277,10 @@ and pending clients can finish on the old one. After a successful startup,
 slow lookups never trip this cold-start deadline.
 
 The runtime key includes the canonical checkout, caller's working directory,
-explicit database override and its canonical target, normalized language
-filters, refresh policy, effective configuration digest, and executable image.
+caller Git ignore locations (`HOME` and `XDG_CONFIG_HOME`), explicit database
+override and its canonical target, normalized language filters, refresh policy,
+effective configuration digest, and executable image. The daemon pins its own
+tsindex data directory before setting these two locations in its children.
 The caller directory preserves relative ignore-file semantics. The explicit
 database spelling preserves the direct client's writer lease and disables
 repo pruning. Both the session worker and index owner compute the digest from
@@ -291,13 +302,16 @@ maximum in aggregate. MCP request IDs stay in the session worker.
 
 A timed-out accepted lookup drops its connection. The worker, index, and other
 sessions remain usable, and its unfinished task stays charged to the session
-until it returns. Failure to acknowledge an incoming connection marks the
-owner unresponsive and retires that generation from future attachments.
-Existing peers retain access while they have leases. Queries and edits execute
-locally in the session worker against the prepared snapshot. Killing a worker
-stops its edits. Background index maintenance can finish for other clients.
-Linked-checkout reconciliation reloads the checkout's own configuration while
-retaining its warm state between refreshes.
+until it returns. After reaping a worker, the supervisor sends its private
+session identifier to the independent intake loop. The owner closes that
+session's idle and waiting connections and indicates whether it still has an
+executing prepare call. Outstanding owner work or an unresponsive intake
+retires the generation from future attachments. Existing peers retain access
+while they have leases. Queries and edits execute locally in the session worker
+against the prepared snapshot. Killing a worker stops its edits. Background
+index maintenance can finish for other clients. Linked-checkout reconciliation
+reloads the checkout's own configuration while retaining its warm state between
+refreshes.
 
 The last connection releases its lease. At most four idle owners survive for a
 default 60 seconds. Owner loss ends its attached sessions, and the next

@@ -84,7 +84,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::mcp::tsindex_home;
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub(super) const COMMIT_INSTALL_HANDOFF: u8 = 1;
+pub(super) const ROLLBACK_INSTALL_HANDOFF: u8 = 0;
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const STARTUP_IO_TIMEOUT: Duration = Duration::from_secs(120);
 pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
@@ -525,7 +527,68 @@ pub enum DaemonRequest {
     },
     KillAll,
     Shutdown,
+    PrepareInstall {
+        daemon_pid: u32,
+    },
     StartSession(StartSessionRequest),
+}
+
+/// Only the two location settings consulted by the global Git ignore matcher.
+/// Carry native paths, including a missing HOME (which uses the user's home
+/// database). Other service settings stay under the daemon's control.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GitIgnoreEnvironment {
+    #[serde(default)]
+    #[cfg_attr(unix, serde(with = "native_path::optional"))]
+    home: Option<PathBuf>,
+    #[serde(default)]
+    #[cfg_attr(unix, serde(with = "native_path::optional"))]
+    xdg_config_home: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+impl GitIgnoreEnvironment {
+    fn current() -> Result<Self> {
+        fn location(key: &str) -> Result<Option<PathBuf>> {
+            std::env::var_os(key)
+                .map(PathBuf::from)
+                .map(|path| {
+                    // Keep an explicitly empty HOME. The matcher consults its
+                    // own fallback; relative locations belong to the caller.
+                    if path.as_os_str().is_empty() || path.is_absolute() {
+                        Ok(path)
+                    } else {
+                        std::path::absolute(&path).with_context(|| format!("cannot resolve {key}"))
+                    }
+                })
+                .transpose()
+        }
+        Ok(Self {
+            home: location("HOME")?,
+            xdg_config_home: location("XDG_CONFIG_HOME")?.filter(|p| !p.as_os_str().is_empty()),
+        })
+    }
+
+    fn apply(&self, cmd: &mut std::process::Command) -> Result<()> {
+        // HOME also supplies the default savings directory. Pin that service
+        // setting before supplying child-specific ignore locations.
+        cmd.env("TSINDEX_HOME", std::path::absolute(tsindex_home())?);
+        for (key, path) in [
+            ("HOME", &self.home),
+            ("XDG_CONFIG_HOME", &self.xdg_config_home),
+        ] {
+            if let Some(path) = path {
+                anyhow::ensure!(
+                    path.is_absolute() || path.as_os_str().is_empty(),
+                    "managed {key} must be absolute"
+                );
+                cmd.env(key, path);
+            } else {
+                cmd.env_remove(key);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -537,6 +600,8 @@ pub struct StartSessionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(unix, serde(with = "native_path::optional"))]
     pub caller_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub git_ignore: GitIgnoreEnvironment,
     #[serde(default)]
     #[cfg_attr(unix, serde(with = "native_path::optional"))]
     pub db: Option<PathBuf>,
@@ -630,6 +695,7 @@ pub enum DaemonResponse {
         killed: Vec<String>,
     },
     Stopping,
+    EndpointReleased,
     Watching,
     SessionReady {
         session_id: String,

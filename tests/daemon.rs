@@ -2232,6 +2232,7 @@ fn session_detail_prunes_escaped_stderr_to_the_encoded_frame_budget() -> Result<
         client_version: env!("CARGO_PKG_VERSION").to_string(),
         root,
         caller_dir: None,
+        git_ignore: Default::default(),
         db: None,
         languages: Vec::new(),
         no_refresh: true,
@@ -2425,6 +2426,7 @@ fn managed_mcp_starts_without_usable_caller_cwd_when_paths_are_absolute() -> Res
                 client_version: env!("CARGO_PKG_VERSION").to_string(),
                 root: root.clone(),
                 caller_dir: Some(dir.path().join("foreign-mount-ns-cwd")),
+                git_ignore: Default::default(),
                 db: Some(db),
                 languages: vec![],
                 no_refresh: false,
@@ -2615,17 +2617,17 @@ fn managed_lookups_preserve_caller_dir_for_linked_ignores_and_global_excludes() 
 
     // Case 2: primary checkout has no explicit ignore files, and an anchored
     // global Git ignore (`/repo/secret.py`) depends on the caller's cwd even
-    // when daemon and client share identical HOME / XDG_CONFIG_HOME.
+    // when the daemon has its own global Git configuration.
     {
         let home = tempdir_in("/tmp")?;
         let xdg = tempdir_in("/tmp")?;
         fs::create_dir_all(xdg.path().join("git"))?;
         fs::write(xdg.path().join("git/ignore"), "/repo/secret.py\n")?;
-        let home_str = home.path().to_string_lossy().into_owned();
-        let xdg_str = xdg.path().to_string_lossy().into_owned();
+        let service_home = tempdir_in("/tmp")?;
+        let service_home_str = service_home.path().to_str().unwrap();
         let daemon = common::TestDaemon::start_with_env(&[
-            ("HOME", home_str.as_str()),
-            ("XDG_CONFIG_HOME", xdg_str.as_str()),
+            ("HOME", service_home_str),
+            ("XDG_CONFIG_HOME", service_home_str),
         ])?;
 
         let dir = tempdir_in("/tmp")?;
@@ -2703,6 +2705,69 @@ fn managed_lookups_preserve_caller_dir_for_linked_ignores_and_global_excludes() 
             0
         );
 
+        // Changing only the global-ignore context must create a different
+        // owner, even when both clients select the identical checkout and DB.
+        let same = McpSession::connect_configured(&daemon.socket, &root, "global-same", |cmd| {
+            cmd.current_dir(dir.path())
+                .arg("--db")
+                .arg(&parent_db)
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", xdg.path());
+        })?;
+        let mut other =
+            McpSession::connect_configured(&daemon.socket, &root, "global-other", |cmd| {
+                cmd.current_dir(dir.path())
+                    .arg("--db")
+                    .arg(&parent_db)
+                    .env("HOME", service_home.path())
+                    .env_remove("XDG_CONFIG_HOME");
+            })?;
+        let filtered_owner = managed_session(&daemon, "global-parent")?.runtime_pid;
+        assert_eq!(
+            managed_session(&daemon, "global-same")?.runtime_pid,
+            filtered_owner
+        );
+        assert_ne!(
+            managed_session(&daemon, "global-other")?.runtime_pid,
+            filtered_owner
+        );
+        assert_eq!(
+            other.call_tool("get_symbol", json!({"name":"global_secret"}))?["total"],
+            1
+        );
+        other.close_gracefully()?;
+        same.close_gracefully()?;
+
+        // With identical XDG settings, HOME's core.excludesFile takes
+        // precedence. Tilde expansion must also see the caller's HOME.
+        let alternate_home = tempdir_in("/tmp")?;
+        fs::write(
+            alternate_home.path().join(".gitconfig"),
+            "[core]\nexcludesfile = ~/global-rules\n",
+        )?;
+        fs::write(alternate_home.path().join("global-rules"), "keep.py\n")?;
+        let mut home_override =
+            McpSession::connect_configured(&daemon.socket, &root, "global-home", |cmd| {
+                cmd.current_dir(dir.path())
+                    .arg("--db")
+                    .arg(&parent_db)
+                    .env("HOME", alternate_home.path())
+                    .env("XDG_CONFIG_HOME", xdg.path());
+            })?;
+        assert_ne!(
+            managed_session(&daemon, "global-home")?.runtime_pid,
+            filtered_owner
+        );
+        assert_eq!(
+            home_override.call_tool("get_symbol", json!({"name":"global_secret"}))?["total"],
+            1
+        );
+        assert_eq!(
+            home_override.call_tool("get_symbol", json!({"name":"global_keep"}))?["total"],
+            0
+        );
+        home_override.close_gracefully()?;
+
         // Managed MCP from inside `repo` gets a separate owner and sees `global_secret`.
         let inside_db = dir.path().join("managed-inside.db");
         let mut inside =
@@ -2728,88 +2793,163 @@ fn managed_lookups_preserve_caller_dir_for_linked_ignores_and_global_excludes() 
 }
 
 #[test]
-fn worker_exiting_cleanly_after_timed_out_lookups_retires_saturated_owner() -> Result<()> {
+fn simultaneous_global_ignore_contexts_read_their_own_shared_database_publication() -> Result<()> {
     let dir = tempdir_in("/tmp")?;
     let root = dir.path().join("repo");
-    fs::create_dir(&root)?;
-    build_fixture(&root, "lib.py", "def recovered_live():\n    pass\n")?;
-    let flag = dir.path().join("first-worker-ran");
-    let script = format!(
-        r#"#!/bin/sh
-case " $* " in
-  *" daemon worker "*)
-    if [ ! -f "{flag}" ]; then
-      : > "{flag}"
-      "$TSINDEX_TEST_RUNTIME_EXE" "$@"
-      status=$?
-      if [ "$status" -eq 0 ]; then
-        exit 76
-      fi
-      exit "$status"
-    fi
-    ;;
-esac
-exec "$TSINDEX_TEST_RUNTIME_EXE" "$@"
-"#,
-        flag = flag.display()
-    );
-
-    let daemon_dir = tempdir_in("/tmp")?;
-    fs::set_permissions(daemon_dir.path(), fs::Permissions::from_mode(0o700))?;
-    let exe = daemon_dir.path().join("tsindex");
-    let socket = daemon_dir.path().join("d.sock");
-    fs::copy(BIN, &exe)?;
-    let _daemon = WrappedDaemon(spawn_copied_daemon(
-        Command::new(&exe)
-            .env("TSINDEX_TEST_RUNTIME_EXE", BIN)
-            .env("TSINDEX_MAX_SESSIONS", "1")
-            .arg("--socket")
-            .arg(&socket)
-            .args(["daemon", "run"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null()),
-    )?);
-    let client =
-        tsindex::daemon::DaemonClient::new(tsindex::daemon::DaemonPaths::resolve(Some(&socket))?);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while client.ping().is_err() {
-        assert!(Instant::now() < deadline, "copied daemon did not start");
-        thread::sleep(Duration::from_millis(10));
+    fs::create_dir_all(root.join(".git"))?;
+    fs::write(root.join("secret.py"), "def policy_symbol():\n    pass\n")?;
+    let mut config = TsIndexConfig::default();
+    config.languages.include = vec!["python".into()];
+    config.server.worktree_refresh_ms = 60_000;
+    config.write(&root)?;
+    let db = dir.path().join("shared.sqlite");
+    let home = dir.path().join("home");
+    fs::create_dir(&home)?;
+    let filtered = dir.path().join("filtered");
+    fs::create_dir_all(filtered.join("git"))?;
+    fs::write(filtered.join("git/ignore"), "secret.py\n")?;
+    let daemon = common::TestDaemon::start()?;
+    let mut clients = Vec::new();
+    for i in 0..4 {
+        let expected = i % 2;
+        let xdg = if expected == 0 { &filtered } else { &home };
+        let client =
+            McpSession::connect_configured(&daemon.socket, &root, &format!("policy-{i}"), |cmd| {
+                cmd.arg("--db")
+                    .arg(&db)
+                    .current_dir(&root)
+                    .env("HOME", &home)
+                    .env("XDG_CONFIG_HOME", xdg);
+            })?;
+        clients.push((client, expected));
     }
-    let helper = daemon_dir.path().join("worker-wrapper");
-    fs::write(&helper, script)?;
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
-    fs::rename(helper, exe)?;
+    let ready = std::sync::Barrier::new(clients.len());
+    thread::scope(|scope| -> Result<()> {
+        let mut jobs = Vec::new();
+        for (mut client, expected) in clients {
+            let ready = &ready;
+            jobs.push(scope.spawn(move || -> Result<()> {
+                ready.wait();
+                for _ in 0..30 {
+                    assert_eq!(
+                        client.call_tool("get_symbol", json!({"name":"policy_symbol"}))?["total"],
+                        expected
+                    );
+                }
+                client.close_gracefully()
+            }));
+        }
+        for job in jobs {
+            job.join().unwrap()?;
+        }
+        Ok(())
+    })
+}
 
-    let mut first = McpSession::connect(&socket, &root, "first-abandoned")?;
-    let first_runtime_pid =
-        daemon_json(&socket, &["daemon", "sessions"])?["active"][0]["runtime_pid"]
-            .as_u64()
-            .context("missing first runtime_pid")? as u32;
+#[test]
+fn cancelling_a_worker_local_edit_preserves_the_peer_and_warm_owner() -> Result<()> {
+    let dir = tempdir_in("/tmp")?;
+    let root = dir.path();
+    build_fixture(root, "lib.py", "def live_symbol():\n    pass\n")?;
+    let daemon = common::TestDaemon::start()?;
+    let mut busy = McpSession::connect(&daemon.socket, root, "edit")?;
+    let mut peer = McpSession::connect(&daemon.socket, root, "peer")?;
+    let original = managed_session(&daemon, "edit")?;
     assert_eq!(
-        first.call_tool("get_symbol", json!({"name":"recovered_live"}))?["total"],
+        managed_session(&daemon, "peer")?.runtime_pid,
+        original.runtime_pid
+    );
+    let _writer = tsindex::maintenance::FileLease::acquire(
+        tsindex::maintenance::writer_lease_path(&tsindex::config::db_path(root)),
+        Duration::from_secs(3),
+    )?;
+    writeln!(
+        busy.child.stdin.as_mut().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":101,
+        "method":"tools/call","params":{"name":"replace_symbol",
+        "arguments":{"name":"live_symbol","file":"lib.py","new_body":"def live_symbol():\n    return 2"}}})
+    )?;
+    assert!(matches!(
+        busy.responses.recv_timeout(Duration::from_millis(150)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    daemon.client()?.kill_session(original.session_id)?;
+    let next = McpSession::connect(&daemon.socket, root, "replacement")?;
+    assert_eq!(
+        managed_session(&daemon, "replacement")?.runtime_pid,
+        original.runtime_pid
+    );
+    assert_eq!(
+        peer.call_tool("get_symbol", json!({"name":"live_symbol"}))?["total"],
         1
     );
-    // Worker answers every request and exits with ABANDONED_LANE_EXIT (76).
-    // Proxy must still treat the session as a clean exit (status 0).
-    first.close_gracefully()?;
-
-    let mut next = McpSession::connect(&socket, &root, "second-fresh")?;
-    let second_runtime_pid =
-        daemon_json(&socket, &["daemon", "sessions"])?["active"][0]["runtime_pid"]
-            .as_u64()
-            .context("missing second runtime_pid")? as u32;
-    assert_ne!(
-        second_runtime_pid, first_runtime_pid,
-        "owner generation must be retired after ABANDONED_LANE_EXIT"
-    );
-    let live = next.call_tool(
-        "query",
-        json!({"language":"python", "query":"(function_definition name: (identifier) @name)"}),
-    )?;
-    assert!(live.to_string().contains("recovered_live"), "{live}");
     next.close_gracefully()?;
-    client.shutdown()?;
-    Ok(())
+    peer.close_gracefully()
+}
+
+#[test]
+fn retry_joins_cold_owner_after_first_client_disconnects() -> Result<()> {
+    let dir = tempdir_in("/tmp")?;
+    let main = dir.path().join("main");
+    let linked = dir.path().join("linked");
+    fs::create_dir_all(main.join(".git"))?;
+    fs::write(main.join("lib.py"), "def cold_symbol():\n    pass\n")?;
+    link_checkout(&main, &linked, "linked")?;
+    fs::write(linked.join("lib.py"), "def cold_symbol():\n    pass\n")?;
+    let _init = tsindex::maintenance::FileLease::acquire(
+        tsindex::config::db_path(&linked).with_extension("prepare.lock"),
+        Duration::from_secs(3),
+    )?;
+    let daemon = common::TestDaemon::start_with_env(&[("TSINDEX_MAX_SESSIONS", "1")])?;
+    let mut original = None;
+    // Exceed per-session lane capacity while cold, proving disconnected
+    // callers also release their waiting slots before initialization ends.
+    for _ in 0..6 {
+        let mut proxy = Command::new(BIN)
+            .arg("--socket")
+            .arg(&daemon.socket)
+            .arg("--root")
+            .arg(&linked)
+            .args(["--no-refresh", "serve", "--mcp", "--via-daemon"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let client = daemon.client()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = client
+                .list_sessions(false)?
+                .0
+                .iter()
+                .find_map(|row| row.runtime_pid)
+            {
+                break pid;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "cold owner never attached");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(*original.get_or_insert(pid), pid);
+        proxy.kill()?;
+        proxy.wait()?;
+        while !client.list_sessions(false)?.0.is_empty() {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "disconnected session did not leave"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    drop(_init);
+    let mut next = McpSession::connect(&daemon.socket, &linked, "retry")?;
+    assert_eq!(
+        Some(managed_session(&daemon, "retry")?.runtime_pid),
+        original
+    );
+    assert_eq!(
+        next.call_tool("get_symbol", json!({"name":"cold_symbol"}))?["total"],
+        1
+    );
+    next.close_gracefully()
 }

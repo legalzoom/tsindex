@@ -1064,17 +1064,41 @@ fn installation_waits_for_legacy_daemon_exit_before_binding() -> Result<()> {
         "#!/bin/sh\ncase \"$*\" in\n *'start tsindex.socket') if [ ! -f \"$LEGACY_CLEANUP_MARKER\" ]; then printf 'manager started before legacy cleanup\n' >&2; exit 72; fi; printf 'intentional manager start failure\n' >&2; exit 42;;\n *) exit 0;;\nesac\n",
     )?;
     fs::set_permissions(&manager, fs::Permissions::from_mode(0o700))?;
-    let output = Command::new(BIN)
-        .arg("--socket")
-        .arg(&socket)
-        .args(["daemon", "install"])
-        .env("PATH", &bin)
-        .env("LEGACY_CLEANUP_MARKER", socket.with_extension("cleanup"))
-        .env("XDG_CONFIG_HOME", scratch.path().join("config"))
-        .env("HOME", scratch.path())
-        .env_remove("TSINDEX_HOME")
-        .env_remove("TSINDEX_SOCKET")
-        .output()?;
+    let install = || {
+        Command::new(BIN)
+            .arg("--socket")
+            .arg(&socket)
+            .args(["daemon", "install"])
+            .env("PATH", &bin)
+            .env("LEGACY_CLEANUP_MARKER", socket.with_extension("cleanup"))
+            .env("XDG_CONFIG_HOME", scratch.path().join("config"))
+            .env("HOME", scratch.path())
+            .env_remove("TSINDEX_HOME")
+            .env_remove("TSINDEX_SOCKET")
+            .output()
+    };
+    // The original protocol cannot hand off a manual process transactionally.
+    // An installer must leave it running rather than recreating it under the
+    // installer's environment and sandbox.
+    let refused = install()?;
+    ensure!(!refused.status.success());
+    ensure!(String::from_utf8_lossy(&refused.stderr).contains("cannot hand off the manual daemon"));
+    ensure!(wait_ready(&socket)? == legacy.0.id());
+    ensure!(!socket.with_extension("cleanup").exists());
+
+    // When the manager owns that same legacy endpoint, its saved definition
+    // provides the rollback path and its delayed exit must precede activation.
+    let units = scratch.path().join("config/systemd/user");
+    fs::create_dir_all(&units)?;
+    fs::write(
+        units.join("tsindex.service"),
+        "[Service]\nExecStart=/unused daemon run\n",
+    )?;
+    fs::write(
+        units.join("tsindex.json"),
+        serde_json::to_vec(&serde_json::json!({"socket": socket}))?,
+    )?;
+    let output = install()?;
     ensure!(!output.status.success());
     ensure!(
         String::from_utf8_lossy(&output.stderr).contains("intentional manager start failure"),
@@ -1667,6 +1691,143 @@ fn install_probes_user_manager_before_stopping_manual_daemon() -> Result<()> {
     ensure!(status.active_sessions == 1);
     ensure!(proxy.0.try_wait()?.is_none());
     ensure!(unsafe { libc::kill(worker_pid as libc::pid_t, 0) } == 0);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn manual_handoff_recovers_when_installer_disconnects() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+
+    let scratch = private_scratch()?;
+    let socket = scratch.path().join("manual.sock");
+    let _original = Daemon(
+        Command::new(BIN)
+            .arg("--socket")
+            .arg(&socket)
+            .args(["daemon", "run"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let pid = wait_ready(&socket)?;
+    let (mut proxy, _) = active_worker(&socket, &scratch.path().join("first"))?;
+    let daemon = client(&socket)?;
+    let mut installer = daemon.connect()?;
+    installer.set_read_timeout(Some(Duration::from_secs(5)))?;
+    serde_json::to_writer(
+        &mut installer,
+        &tsindex::daemon::DaemonRequest::PrepareInstall { daemon_pid: pid },
+    )?;
+    installer.write_all(b"\n")?;
+    let mut ready = String::new();
+    BufReader::new(&installer).read_line(&mut ready)?;
+    ensure!(matches!(
+        serde_json::from_str(&ready)?,
+        tsindex::daemon::DaemonResponse::EndpointReleased
+    ));
+    ensure!(!socket.exists());
+    // A dead installer cannot send a decision. EOF must give the original
+    // supervisor its listener back with the existing proxy still connected.
+    let lease = tsindex::maintenance::FileLease::try_acquire(&daemon.paths().lock_path)?
+        .context("manual daemon kept its instance lease")?;
+    drop(installer);
+    // The provisional service can still hold the instance lease when its installer
+    // dies. Its eventual exit should let the original workers resume.
+    thread::sleep(Duration::from_millis(250));
+    drop(lease);
+    ensure!(wait_ready(&socket)? == pid);
+    ensure!(daemon.ping()?.active_sessions == 1 && proxy.0.try_wait()?.is_none());
+    let (_second, _) = active_worker(&socket, &scratch.path().join("second"))?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn manual_install_handoff_rolls_back_or_commits_after_activation() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for success in [false, true] {
+        let scratch = private_scratch()?;
+        let socket = scratch.path().join("manual.sock");
+        let mut manual = Daemon(
+            Command::new(BIN)
+                .arg("--socket")
+                .arg(&socket)
+                .args(["daemon", "run"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        let pid = wait_ready(&socket)?;
+        let (mut proxy, worker_pid) = active_worker(&socket, &scratch.path().join("repo"))?;
+        let bin = scratch.path().join("bin");
+        fs::create_dir(&bin)?;
+        let manager = bin.join(if cfg!(target_os = "linux") {
+            "systemctl"
+        } else {
+            "launchctl"
+        });
+        fs::write(
+            &manager,
+            r#"#!/bin/sh
+case "$*" in
+    "print "*"/com.legalzoom.tsindex.daemon") echo 'Could not find service' >&2; exit 113;;
+    "--user start tsindex.socket"|"bootstrap "*)
+        if [ -S "$HANDOFF_SOCKET" ]; then echo 'manual endpoint still bound' >&2; exit 41; fi
+        if [ "$HANDOFF_SUCCESS" = 0 ]; then echo 'injected activation failure' >&2; exit 42; fi
+        "$HANDOFF_BIN" --socket "$HANDOFF_SOCKET" daemon run </dev/null >/dev/null 2>&1 &
+        ;;
+esac
+exit 0
+"#,
+        )?;
+        fs::set_permissions(&manager, fs::Permissions::from_mode(0o700))?;
+        // The fake manager starts a real private listener for the success case.
+        // Always stop it, including if a subsequent assertion fails.
+        struct StopEndpoint<'a>(&'a Path);
+        impl Drop for StopEndpoint<'_> {
+            fn drop(&mut self) {
+                if let Ok(client) = client(self.0) {
+                    let _ = client.shutdown();
+                }
+            }
+        }
+        let _stop = StopEndpoint(&socket);
+        let output = Command::new(BIN)
+            .arg("--socket")
+            .arg(&socket)
+            .args(["daemon", "install"])
+            .env("HOME", scratch.path())
+            .env("XDG_CONFIG_HOME", scratch.path().join("config"))
+            .env("PATH", &bin)
+            .env("HANDOFF_BIN", BIN)
+            .env("HANDOFF_SOCKET", &socket)
+            .env("HANDOFF_SUCCESS", if success { "1" } else { "0" })
+            .env_remove("TSINDEX_HOME")
+            .env_remove("TSINDEX_SOCKET")
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success() == success, "{stderr}");
+        let status = client(&socket)?.ping()?;
+        if success {
+            ensure!(status.daemon_pid != pid);
+            ensure!(manual.0.wait()?.success());
+            proxy.0.wait()?;
+            ensure!(status.active_sessions == 0);
+        } else {
+            ensure!(
+                stderr.contains("injected activation failure")
+                    && !stderr.contains("rollback was incomplete"),
+                "{stderr}"
+            );
+            ensure!(status.daemon_pid == pid && status.active_sessions == 1);
+            ensure!(proxy.0.try_wait()?.is_none());
+            ensure!(unsafe { libc::kill(worker_pid as libc::pid_t, 0) } == 0);
+        }
+        let (_new_proxy, _worker) = active_worker(&socket, &scratch.path().join("second"))?;
+    }
     Ok(())
 }
 

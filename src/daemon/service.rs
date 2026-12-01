@@ -3,7 +3,7 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -443,10 +443,28 @@ fn write_file_atomically(path: &Path, contents: &str) -> Result<()> {
 }
 
 fn wait_for_daemon_ready(paths: &DaemonPaths, timeout: Duration) -> Result<DaemonStatus> {
+    wait_for_daemon_owner(paths, timeout, None)
+}
+
+fn wait_for_daemon_owner(
+    paths: &DaemonPaths,
+    timeout: Duration,
+    owner: Option<&ProcessOwner>,
+) -> Result<DaemonStatus> {
     let client = DaemonClient::new(paths.clone());
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(status) = client.ping() {
+        if let Some(owner) = owner
+            && owner.has_ended()
+        {
+            bail!(
+                "original manual daemon PID {} exited during handoff",
+                owner.pid()
+            );
+        }
+        if let Ok(status) = client.ping()
+            && owner.is_none_or(|owner| status.daemon_pid == owner.pid())
+        {
             return Ok(status);
         }
         if Instant::now() >= deadline {
@@ -534,6 +552,53 @@ fn stop_captured_daemon(paths: &DaemonPaths, owner: Option<ProcessOwner>) -> Res
     Ok(true)
 }
 
+/// The manual daemon retains its process, workers and confinement while only
+/// the endpoint is released. Closing this connection rolls back the handoff.
+struct ManualInstallHandoff {
+    owner: ProcessOwner,
+    control: UnixStream,
+}
+
+impl ManualInstallHandoff {
+    fn begin(paths: &DaemonPaths, owner: ProcessOwner) -> Result<Self> {
+        let mut control = DaemonClient::new(paths.clone()).connect()?;
+        control.set_write_timeout(Some(super::CONTROL_IO_TIMEOUT))?;
+        control.set_read_timeout(Some(STOP_TIMEOUT))?;
+        super::write_json_line(
+            &mut control,
+            &super::DaemonRequest::PrepareInstall {
+                daemon_pid: owner.pid(),
+            },
+        )?;
+        let reply = super::read_bounded_line(
+            &mut io::BufReader::new(&control),
+            super::MAX_CONTROL_LINE_BYTES,
+        )?;
+        let response: super::DaemonResponse = serde_json::from_str(&reply)?;
+        anyhow::ensure!(
+            matches!(response, super::DaemonResponse::EndpointReleased),
+            "manual daemon did not release the endpoint"
+        );
+        Ok(Self { owner, control })
+    }
+
+    fn commit(mut self) -> Result<()> {
+        if !self.owner.has_ended() {
+            self.control.write_all(&[super::COMMIT_INSTALL_HANDOFF])?;
+        }
+        wait_for_daemon_exit(&self.owner, STOP_TIMEOUT)
+    }
+
+    fn rollback(mut self, paths: &DaemonPaths) -> Result<()> {
+        // Losing the stream also signals rollback. In either case the original
+        // PID must answer at the original endpoint before reporting recovery.
+        let _ = self.control.write_all(&[super::ROLLBACK_INSTALL_HANDOFF]);
+        drop(self.control);
+        wait_for_daemon_owner(paths, START_TIMEOUT, Some(&self.owner))?;
+        Ok(())
+    }
+}
+
 fn read_log_tail(log_path: &Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = fs::File::open(log_path) else {
@@ -593,6 +658,18 @@ pub fn install_service(
     // manual daemon on a first-time install (where capture had no definitions
     // to query the manager about).
     probe_user_manager()?;
+    // A manager can restore its own job from saved definitions. A manually
+    // launched process alone can resume with its original environment, limits
+    // and sandbox. Negotiate that recovery before disrupting either endpoint.
+    let target_managed = previous.active && installed_endpoint_matches(paths)?;
+    let (manual, owner) = match owner {
+        Some(owner) if !target_managed && !owner.has_ended() => {
+            let handoff = ManualInstallHandoff::begin(paths, owner)
+                .context("cannot hand off the manual daemon safely; use a different socket, or stop the manual daemon before installing")?;
+            (Some(handoff), None)
+        }
+        owner => (None, owner),
+    };
     let mut installing_definitions = false;
     let result = (|| -> Result<DaemonStatus> {
         if previous.service.is_some() {
@@ -610,14 +687,36 @@ pub fn install_service(
             })?,
         )?;
         start_os_service()?;
-        wait_for_daemon_ready(paths, START_TIMEOUT)
+        let status = wait_for_daemon_ready(paths, START_TIMEOUT)?;
+        anyhow::ensure!(
+            manual
+                .as_ref()
+                .is_none_or(|m| m.owner.pid() != status.daemon_pid),
+            "manager activation did not take ownership of the endpoint"
+        );
+        Ok(status)
     })();
     match result {
-        Ok(status) => Ok((inspect_service(), status)),
+        Ok(status) => {
+            if let Some(manual) = manual {
+                manual
+                    .commit()
+                    .context("service activated; failed to confirm the manual daemon exited")?;
+            }
+            Ok((inspect_service(), status))
+        }
         Err(error) => {
-            if let Err(rollback) = previous.restore(installing_definitions) {
+            let restored = previous.restore(installing_definitions);
+            let resumed = manual.map_or(Ok(()), |m| m.rollback(paths));
+            let failures: Vec<_> = [restored, resumed]
+                .into_iter()
+                .filter_map(Result::err)
+                .map(|e| format!("{e:#}"))
+                .collect();
+            if !failures.is_empty() {
                 return Err(error).context(format!(
-                    "service installation failed and rollback was incomplete: {rollback:#}"
+                    "service installation failed and rollback was incomplete: {}",
+                    failures.join("; ")
                 ));
             }
             Err(error)

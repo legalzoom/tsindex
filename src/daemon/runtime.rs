@@ -9,8 +9,8 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,9 +31,9 @@ pub(super) const MAX_IDLE: usize = 4;
 // Distinguish an unresponsive shared resolver from a failed tool or an
 // independently cancelled MCP worker when the supervisor reaps the child.
 pub(super) const LOOKUP_TIMEOUT_EXIT: i32 = 75;
-/// Signal cleanly that a worker exited normally after timing out at least one
-/// owner lookup, so the supervisor retires its generation for new attachments.
-pub(crate) const ABANDONED_LANE_EXIT: i32 = 76;
+// Only the independent intake loop handles session teardown. Allow a short
+// grace for scheduling before treating an unresponsive generation as failed.
+const SESSION_END_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn generation_digest(config: &TsIndexConfig) -> Result<String> {
     // Both children calculate this themselves. A package replacement between
@@ -80,6 +80,7 @@ pub(super) struct RuntimeKey {
     root: PathBuf,
     #[serde(with = "super::native_path")]
     caller_dir: PathBuf,
+    git_ignore: super::GitIgnoreEnvironment,
     // An explicit DB disables repo pruning even if it names the default file.
     #[serde(with = "super::native_path::optional")]
     db: Option<PathBuf>,
@@ -156,6 +157,7 @@ impl RuntimeKey {
         Ok(Self {
             root,
             caller_dir,
+            git_ignore: super::GitIgnoreEnvironment::current()?,
             db,
             writer_lease,
             languages,
@@ -171,6 +173,7 @@ impl RuntimeKey {
 pub(super) struct WorkerRuntimeRequest {
     pub protocol: u32,
     pub runtime_key: RuntimeKey,
+    pub session: [u8; 16],
 }
 
 pub(super) fn add_settings(
@@ -200,6 +203,10 @@ pub(super) struct RuntimeLease {
 impl RuntimeLease {
     pub fn channel(&self) -> BorrowedFd<'_> {
         self.generation.channel.as_fd()
+    }
+
+    pub fn end_session(&self, session: [u8; 16]) -> Result<bool> {
+        end_session(&self.generation.channel, session)
     }
 
     pub fn mark_ready(&self) {
@@ -234,8 +241,12 @@ struct Entry {
 impl Entry {
     fn start(key: &RuntimeKey, executable: &Path, max_lanes: usize) -> Result<Self> {
         let (channel, receiver) = UnixStream::pair()?;
-        channel.set_write_timeout(Some(STARTUP_IO_TIMEOUT))?;
+        // One byte and a descriptor enter the intake queue. This short
+        // enqueue deadline also bounds teardown on platforms without per-call
+        // nonblocking send. Readiness retains its separate startup deadline.
+        channel.set_write_timeout(Some(SESSION_END_TIMEOUT))?;
         let mut cmd = Command::new(executable);
+        key.git_ignore.apply(&mut cmd)?;
         // A stalled checkout must not block the single pool thread in pre-exec
         // chdir. The new process enters the root after installing its lifeline.
         add_settings(
@@ -324,7 +335,11 @@ fn child_pending(child: &mut Child) -> bool {
 }
 
 enum PoolMessage {
-    Acquire(RuntimeKey, PathBuf, mpsc::SyncSender<Result<RuntimeLease>>),
+    Acquire(
+        Box<RuntimeKey>,
+        PathBuf,
+        mpsc::SyncSender<Result<RuntimeLease>>,
+    ),
     Retire(Arc<Generation>),
     Stop,
 }
@@ -358,7 +373,11 @@ impl RuntimePool {
     pub fn acquire(&self, key: RuntimeKey, executable: &Path) -> Result<RuntimeLease> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.inbox
-            .send(PoolMessage::Acquire(key, executable.to_owned(), tx))
+            .send(PoolMessage::Acquire(
+                Box::new(key),
+                executable.to_owned(),
+                tx,
+            ))
             .map_err(|_| anyhow!("index runtime pool stopped"))?;
         rx.recv().context("index runtime pool stopped")?
     }
@@ -533,7 +552,7 @@ fn run_pool(
         owners.collect(idle);
         match message {
             Ok(PoolMessage::Acquire(key, image, reply)) => {
-                let result = owners.acquire(key, &image, Instant::now());
+                let result = owners.acquire(*key, &image, Instant::now());
                 count.store(owners.resident(), Ordering::Relaxed);
                 let _ = reply.send(result);
             }
@@ -559,6 +578,7 @@ enum Lookup {
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Ready,
+    PublicationChanged,
     Prepared(Box<PreparedTool>),
     Error {
         detail: String,
@@ -586,6 +606,8 @@ fn inherited_socket(fd: i32) -> Result<UnixStream> {
 struct OpenLane {
     session: [u8; 16],
     protocol: u32,
+    #[serde(default)]
+    end_session: bool,
 }
 
 pub(crate) struct SessionResolver {
@@ -593,7 +615,6 @@ pub(crate) struct SessionResolver {
     session: [u8; 16],
     idle: Mutex<Vec<BufReader<UnixStream>>>,
     lookup_timeout: Duration,
-    abandoned_lane: AtomicBool,
 }
 
 impl SessionResolver {
@@ -607,18 +628,22 @@ impl SessionResolver {
     ) -> Result<Self> {
         let bootstrap = inherited_socket(fd)?;
         let key = RuntimeKey::resolve(root, db, languages, no_refresh, caller_dir)?;
+        let mut session = [0u8; 16];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut session)?;
         std::env::set_current_dir(&key.caller_dir)?;
         super::write_json_line(
             &mut io::stdout(),
             &WorkerRuntimeRequest {
                 protocol: PROTOCOL_VERSION,
                 runtime_key: key,
+                session,
             },
         )?;
         let capability = fds::recv_fd(&bootstrap)?
             .context("supervisor closed before assigning an index owner")?;
         drop(bootstrap);
-        let resolver = Self::attach(UnixStream::from(capability), STARTUP_IO_TIMEOUT)?;
+        let resolver =
+            Self::attach_with_id(UnixStream::from(capability), STARTUP_IO_TIMEOUT, session)?;
         // This shared endpoint carries only descriptor transfers towards the
         // owner. Its EOF applies to the generation, independently of a lane.
         let mut monitor = resolver.channel.try_clone()?;
@@ -633,19 +658,23 @@ impl SessionResolver {
         Ok(resolver)
     }
 
-    pub(crate) fn has_abandoned_lane(&self) -> bool {
-        self.abandoned_lane.load(Ordering::Acquire)
-    }
-
+    #[cfg(test)]
     fn attach(channel: UnixStream, lookup_timeout: Duration) -> Result<Self> {
         let mut session = [0u8; 16];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut session)?;
+        Self::attach_with_id(channel, lookup_timeout, session)
+    }
+
+    fn attach_with_id(
+        channel: UnixStream,
+        lookup_timeout: Duration,
+        session: [u8; 16],
+    ) -> Result<Self> {
         let resolver = Self {
             channel,
             session,
             idle: Mutex::new(Vec::new()),
             lookup_timeout,
-            abandoned_lane: AtomicBool::new(false),
         };
         let first = resolver.open_lane()?;
         resolver
@@ -666,11 +695,28 @@ impl SessionResolver {
             &mut local,
             &OpenLane {
                 session: self.session,
+                end_session: false,
                 protocol: PROTOCOL_VERSION,
             },
         )?;
-        let receipt = fds::send_fd(&self.channel, remote.as_fd())
-            .and_then(|()| await_receipt(&mut local, &self.channel, STARTUP_IO_TIMEOUT));
+        // The same socket also carries bounded teardown probes. Retry a full
+        // queue for an ordinary open through the full client startup window.
+        let deadline = Instant::now() + STARTUP_IO_TIMEOUT;
+        let queued = loop {
+            match fds::send_fd(&self.channel, remote.as_fd()) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) && Instant::now() < deadline =>
+                {
+                    continue;
+                }
+                result => break result,
+            }
+        };
+        let receipt =
+            queued.and_then(|()| await_receipt(&mut local, &self.channel, STARTUP_IO_TIMEOUT));
         if let Err(error) = receipt {
             if matches!(
                 error.kind(),
@@ -708,18 +754,13 @@ impl SessionResolver {
         write_bounded_json(lane.get_mut(), &request, MAX_MCP_FRAME_BYTES)?;
         // A timeout after admission releases just this stream. The server
         // charges its running task to this session until prepare actually ends.
-        let reply = match read_reply(&mut lane) {
-            Ok(reply) => reply,
-            Err(error) => {
-                self.abandoned_lane.store(true, Ordering::Release);
-                return Err(error).context("index lookup did not complete");
-            }
-        };
+        let reply = read_reply(&mut lane).context("index lookup did not complete")?;
         self.idle
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(lane);
         match reply {
+            Reply::PublicationChanged => Err(crate::maintenance::PublicationChanged.into()),
             Reply::Error {
                 detail,
                 invalid_params: true,
@@ -899,13 +940,23 @@ fn serve_lanes<T: ToolResolver + Send>(
 ) -> Result<()> {
     // An actual client owns a private stream before initialization can fail.
     // The intake loop keeps acknowledging other attachments during a cold start.
-    let Some(first) = next_lane(&channel)? else {
-        return Ok(());
+    let first = loop {
+        let Some((hello, mut lane)) = next_lane(&channel)? else {
+            return Ok(());
+        };
+        if !hello.end_session {
+            break (hello, lane);
+        }
+        // A client can disappear before sending its first OpenLane. No
+        // checkout initialization is needed to acknowledge its empty session.
+        let _ = lane.get_mut().write_all(&[0]);
     };
     let initialized = OnceLock::new();
+    let wake = (Mutex::new(()), Condvar::new());
     thread::scope(|scope| -> Result<()> {
         let state = &initialized;
         let notify = &channel;
+        let wake = &wake;
         scope.spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(initialize))
                 .unwrap_or_else(|_| Err(anyhow!("index initializer panicked")));
@@ -914,21 +965,40 @@ fn serve_lanes<T: ToolResolver + Send>(
                 // client receives its detailed error and attempts a repair.
                 let _ = notify.shutdown(std::net::Shutdown::Both);
             }
+            let _guard = wake.0.lock().unwrap_or_else(|p| p.into_inner());
             let _ = state.set(result);
+            wake.1.notify_all();
         });
-        let mut lanes = Vec::<([u8; 16], thread::ScopedJoinHandle<'_, ()>)>::new();
+        let mut lanes = Vec::<([u8; 16], Arc<AtomicU8>, thread::ScopedJoinHandle<'_, ()>)>::new();
         let mut next = Some(first);
         while let Some((hello, mut lane)) = next {
-            lanes.retain(|(_, handle)| !handle.is_finished());
+            lanes.retain(|(_, _, handle)| !handle.is_finished());
             let session_count = lanes
                 .iter()
-                .filter(|(session, _)| *session == hello.session)
+                .filter(|(session, _, _)| *session == hello.session)
                 .count();
             if hello.protocol != PROTOCOL_VERSION {
                 let _ = send_error(
                     lane.get_mut(),
                     "index runtime protocol mismatch; restart the daemon",
                 );
+            } else if hello.end_session {
+                let _guard = wake.0.lock().unwrap_or_else(|p| p.into_inner());
+                let mut busy = false;
+                lanes.retain(|(session, activity, _)| {
+                    if *session != hello.session {
+                        return true;
+                    }
+                    // Release this session's idle/cold slots immediately. Any
+                    // executing call stays charged until the thread finishes.
+                    let executing =
+                        activity.fetch_or(LANE_CLOSED, Ordering::AcqRel) & LANE_PREPARING != 0;
+                    busy |= executing;
+                    executing
+                });
+                wake.1.notify_all();
+                drop(_guard);
+                let _ = lane.get_mut().write_all(&[u8::from(busy)]);
             } else if lanes.len() >= max_lanes
                 || session_count >= crate::mcp::MAX_CONCURRENT_REQUESTS
             {
@@ -937,18 +1007,40 @@ fn serve_lanes<T: ToolResolver + Send>(
                     "resolver capacity reached; retry after an outstanding lookup finishes",
                 );
             } else {
+                let activity = Arc::new(AtomicU8::new(LANE_IDLE));
+                let owned = activity.clone();
                 let task = thread::Builder::new()
                     .name("tsindex-resolve".into())
-                    .spawn_scoped(scope, move || match state.wait() {
-                        Ok(runtimes) => {
-                            let _ = serve_lane(lane, runtimes);
+                    .spawn_scoped(scope, move || {
+                        // Disconnecting a cold caller releases its slot even
+                        // while another checkout process holds the seed lock.
+                        if state.get().is_none() {
+                            drop(
+                                wake.1
+                                    .wait_while(
+                                        wake.0.lock().unwrap_or_else(|p| p.into_inner()),
+                                        |_| {
+                                            state.get().is_none()
+                                                && owned.load(Ordering::Acquire) != LANE_CLOSED
+                                        },
+                                    )
+                                    .unwrap_or_else(|p| p.into_inner()),
+                            );
                         }
-                        Err(error) => {
-                            let _ = send_error(lane.get_mut(), &format!("{error:#}"));
+                        if owned.load(Ordering::Acquire) == LANE_CLOSED {
+                            return;
+                        }
+                        match state.wait() {
+                            Ok(runtimes) => {
+                                let _ = serve_lane(lane, runtimes, &owned);
+                            }
+                            Err(error) => {
+                                let _ = send_error(lane.get_mut(), &format!("{error:#}"));
+                            }
                         }
                     });
                 if let Ok(handle) = task {
-                    lanes.push((hello.session, handle));
+                    lanes.push((hello.session, activity, handle));
                 }
             }
             next = next_lane(&channel)?;
@@ -958,6 +1050,32 @@ fn serve_lanes<T: ToolResolver + Send>(
         }
         Ok(())
     })
+}
+
+// The worker has already exited. Ask the independent owner intake whether
+// this session left a prepare call running. The reaper can then distinguish
+// a blocked owner from a worker killed during a local edit or cold attach.
+fn end_session(channel: &UnixStream, session: [u8; 16]) -> Result<bool> {
+    let (mut local, remote) = UnixStream::pair()?;
+    local.set_read_timeout(Some(SESSION_END_TIMEOUT))?;
+    super::write_json_line(
+        &mut local,
+        &OpenLane {
+            session,
+            protocol: PROTOCOL_VERSION,
+            end_session: true,
+        },
+    )?;
+    fds::send_fd(channel, remote.as_fd())?;
+    await_receipt(&mut local, channel, SESSION_END_TIMEOUT)?;
+    drop(remote);
+    let mut state = [0];
+    local.read_exact(&mut state)?;
+    match state {
+        [0] => Ok(false),
+        [1] => Ok(true),
+        _ => bail!("invalid index runtime session-end response"),
+    }
 }
 
 fn next_lane(channel: &UnixStream) -> Result<Option<(OpenLane, BufReader<UnixStream>)>> {
@@ -993,17 +1111,55 @@ fn send_error(stream: &mut UnixStream, detail: &str) -> Result<()> {
     )
 }
 
-fn serve_lane(mut lane: BufReader<UnixStream>, runtimes: &impl ToolResolver) -> Result<()> {
+const LANE_IDLE: u8 = 0;
+const LANE_PREPARING: u8 = 1;
+const LANE_CLOSED: u8 = 2;
+
+fn serve_lane(
+    mut lane: BufReader<UnixStream>,
+    runtimes: &impl ToolResolver,
+    activity: &AtomicU8,
+) -> Result<()> {
     write_bounded_json(lane.get_mut(), &Reply::Ready, MAX_MCP_FRAME_BYTES)?;
     while let Ok(line) = read_bounded_line(&mut lane, MAX_MCP_FRAME_BYTES) {
         let Lookup::Prepare { repo, live_query } = serde_json::from_str(&line)?;
+        // A request queued before worker death can arrive here after teardown.
+        // Starting it and closing the session must be mutually exclusive.
+        if activity
+            .compare_exchange(
+                LANE_IDLE,
+                LANE_PREPARING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            break;
+        }
         let reply = runtimes
             .prepare(repo.as_deref(), live_query)
             .map(|prepared| Reply::Prepared(Box::new(prepared)))
-            .unwrap_or_else(|err| Reply::Error {
-                invalid_params: err.is::<InvalidParams>(),
-                detail: format!("{err:#}"),
+            .unwrap_or_else(|err| {
+                if err.is::<crate::maintenance::PublicationChanged>() {
+                    Reply::PublicationChanged
+                } else {
+                    Reply::Error {
+                        invalid_params: err.is::<InvalidParams>(),
+                        detail: format!("{err:#}"),
+                    }
+                }
             });
+        if activity
+            .compare_exchange(
+                LANE_PREPARING,
+                LANE_IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            break;
+        }
         write_bounded_json(lane.get_mut(), &reply, MAX_MCP_FRAME_BYTES)?;
     }
     Ok(())
@@ -1078,6 +1234,7 @@ mod tests {
                 &mut local,
                 &OpenLane {
                     session: [id; 16],
+                    end_session: false,
                     protocol: PROTOCOL_VERSION,
                 },
             )?;
@@ -1331,7 +1488,24 @@ mod tests {
     }
 
     #[test]
-    fn abandoned_lookup_marks_resolver_for_generation_retirement() -> Result<()> {
+    fn unresponsive_intake_bounds_the_session_end_probe() -> Result<()> {
+        let (supervisor, _unresponsive_owner) = UnixStream::pair()?;
+        let start = Instant::now();
+        let error = end_session(&supervisor, [0; 16]).unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ))
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        Ok(())
+    }
+
+    #[test]
+    fn session_end_distinguishes_running_preparation_from_completed_or_idle_lanes() -> Result<()> {
         use std::sync::Condvar;
         type Gate = Arc<(Mutex<bool>, Condvar)>;
         struct Release(Gate);
@@ -1376,14 +1550,39 @@ mod tests {
                 })
             })
         });
-        let resolver = SessionResolver::attach(sender, Duration::from_millis(100))?;
-        assert!(!resolver.has_abandoned_lane());
+        let peer = SessionResolver::attach(sender.try_clone()?, Duration::from_secs(2))?;
+        let resolver = SessionResolver::attach(sender.try_clone()?, Duration::from_millis(100))?;
         resolver.prepare(None, true)?;
-        assert!(!resolver.has_abandoned_lane());
         assert!(resolver.prepare(None, false).is_err());
-        assert!(resolver.has_abandoned_lane());
-        drop(release);
+        let peer_id = peer.session;
+        let busy_id = resolver.session;
+        drop(peer);
         drop(resolver);
+        assert!(!end_session(&sender, peer_id)?);
+        assert!(end_session(&sender, busy_id)?);
+
+        let recovering = SessionResolver::attach(sender.try_clone()?, Duration::from_millis(100))?;
+        let mut lane = recovering.open_lane()?;
+        write_bounded_json(
+            lane.get_mut(),
+            &Lookup::Prepare {
+                repo: None,
+                live_query: false,
+            },
+            MAX_MCP_FRAME_BYTES,
+        )?;
+        assert!(read_reply(&mut lane).is_err());
+        drop(release);
+        // Read the late answer so completion is observed before we reap this
+        // session. Its earlier timeout alone must not retire the owner.
+        lane.get_mut()
+            .set_read_timeout(Some(Duration::from_secs(3)))?;
+        assert!(matches!(read_reply(&mut lane)?, Reply::Prepared(_)));
+        let id = recovering.session;
+        drop(lane);
+        drop(recovering);
+        assert!(!end_session(&sender, id)?);
+        drop(sender);
         listener.join().unwrap()?;
         Ok(())
     }

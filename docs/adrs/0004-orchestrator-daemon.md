@@ -59,8 +59,10 @@ through its independent intake loop and bounds total connections to four times
 the effective session maximum. MCP request IDs stay within each worker.
 Accepted lookups that time out release their connection while unfinished work
 continues counting against that session until it returns. Other sessions and
-the index owner continue. A failed intake acknowledgement retires the owner
-for future attachments while existing peers retain their generation.
+the index owner continue. After reaping the worker, the supervisor consults the
+owner's intake loop. An unfinished prepare call or an unresponsive intake
+retires that generation for new clients. Cold initialization and worker-local
+edit cancellation leave a healthy generation available for retries.
 
 Actual owner loss ends its attached sessions. A stopped owner is terminated
 and replaced on the next attachment, and its old sessions end when it exits.

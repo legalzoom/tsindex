@@ -1,6 +1,6 @@
 [package]
 name = "tsindex"
-version = "1.9.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Local tree-sitter code navigation for CLI and MCP clients"
@@ -19,6 +19,7 @@ memchr = "=2.8.0"
 notify = "8.2"
 # Preserve the existing fallible SQL count conversions with the patched bindings.
 rusqlite = { version = "0.41.1", features = ["bundled", "backup", "fallible_uint"] }
+same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -47,6 +48,9 @@ tree-sitter-sequel = "0.3.11"
 tree-sitter-swift = "0.7.3"
 tree-sitter-typescript = "0.23"
 tree-sitter-yaml = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

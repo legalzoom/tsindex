@@ -31,10 +31,20 @@ use crate::model::{
 use crate::watch::under_any;
 use crate::watch::{ChangeReceiver, WatchRegistry, changes};
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Runtime {
+    #[cfg_attr(unix, serde(with = "crate::daemon::native_path"))]
     pub root: PathBuf,
+    #[cfg_attr(unix, serde(with = "crate::daemon::native_path"))]
     pub db_path: PathBuf,
+    /// A server-prepared indexed read must use this specific SQLite snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) read_publication: Option<i64>,
+    #[serde(default)]
+    pub(crate) force_query_walk: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(unix, serde(with = "crate::daemon::native_path::optional"))]
+    writer_lease: Option<PathBuf>,
     pub config: TsIndexConfig,
     pub languages: Vec<String>,
     pub jobs: usize,
@@ -47,7 +57,9 @@ pub struct Runtime {
     /// additive read-path migration could not run (e.g. a read-only
     /// filesystem). Reads then project `0 AS partial` instead of `f.partial`
     /// so a v3 index stays readable; `partial` simply reports `false`.
+    #[serde(skip)]
     legacy_partial: AtomicBool,
+    #[serde(skip)]
     pub(crate) private_stage: bool,
 }
 
@@ -56,6 +68,9 @@ impl Clone for Runtime {
         Self {
             root: self.root.clone(),
             db_path: self.db_path.clone(),
+            read_publication: self.read_publication,
+            force_query_walk: self.force_query_walk,
+            writer_lease: self.writer_lease.clone(),
             config: self.config.clone(),
             languages: self.languages.clone(),
             jobs: self.jobs,
@@ -356,6 +371,9 @@ impl Runtime {
         Self {
             root,
             db_path,
+            read_publication: None,
+            force_query_walk: false,
+            writer_lease: None,
             config,
             languages,
             jobs: 1,
@@ -373,6 +391,16 @@ impl Runtime {
     pub fn with_repo_pruning(mut self, prune: bool) -> Self {
         self.prune_repos = prune;
         self
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_writer_lease(mut self, path: Option<PathBuf>) -> Self {
+        self.writer_lease = path;
+        self
+    }
+
+    pub(crate) fn acquire_writer(&self) -> Result<crate::maintenance::WriterLease> {
+        crate::maintenance::acquire_writer(&self.db_path, self.writer_lease.as_deref())
     }
 
     pub fn initialize(&self) -> Result<()> {
@@ -400,10 +428,7 @@ impl Runtime {
         let _writer = if staging {
             None
         } else {
-            Some(crate::maintenance::FileLease::acquire(
-                crate::maintenance::writer_lease_path(&self.db_path),
-                Duration::from_secs(30),
-            )?)
+            Some(self.acquire_writer()?)
         };
         self.initialize()?;
         if !staging && crate::overlay::is_overlay(&self.db_path)? {
@@ -616,10 +641,7 @@ impl Runtime {
         if crate::overlay::is_overlay(&self.db_path)? {
             return self.build(true, None);
         }
-        let _writer = crate::maintenance::FileLease::acquire(
-            crate::maintenance::writer_lease_path(&self.db_path),
-            Duration::from_secs(30),
-        )?;
+        let _writer = self.acquire_writer()?;
         // Schema bootstrap happens once in `watch()`/`update_paths`, not per
         // batch: `create_schema` upserts repos and stamps pragmas, which would
         // take a write lock on every debounced event even when nothing changed.
@@ -1202,6 +1224,15 @@ impl Runtime {
         Ok(())
     }
 
+    pub(crate) fn check_read_publication(&self, conn: &Connection) -> Result<()> {
+        if let Some(expected) = self.read_publication
+            && crate::maintenance::snapshot_publication(conn)? != expected
+        {
+            return Err(crate::maintenance::PublicationChanged.into());
+        }
+        Ok(())
+    }
+
     /// Open a read-only database connection and surface the stale-index
     /// warning if the on-disk schema version is older than this binary.
     ///
@@ -1251,7 +1282,11 @@ impl Runtime {
         }
         conn.execute_batch("BEGIN DEFERRED")?;
         crate::overlay::attach_views(&conn)?;
-        ensure_index_ready(&conn)?;
+        if self.read_publication.is_some() {
+            self.check_read_publication(&conn)?;
+        } else {
+            ensure_index_ready(&conn)?;
+        }
         Ok(conn)
     }
 
@@ -1527,13 +1562,10 @@ impl Runtime {
     /// original file didn't already have, so a bad edit leaves the file
     /// untouched instead of corrupting it.
     pub fn replace_symbol(&self, args: ReplaceSymbolArgs) -> Result<ReplaceSymbolResponse> {
-        // Parallel requests must read after the preceding source edit has
-        // published. Hold the checkout's writer lease through read, parse and
-        // atomic rename so two replacements cannot overwrite one another.
-        let _writer = crate::maintenance::FileLease::acquire(
-            crate::maintenance::writer_lease_path(&self.db_path),
-            Duration::from_secs(30),
-        )?;
+        // Keep ingestion coordinated with this database and older tsindex clients.
+        // Independent databases can point at the same source, so the source
+        // itself is also locked below, always after acquiring the writer lease.
+        let _writer = self.acquire_writer()?;
         let workspaces = self.workspaces()?;
         let workspace = match &args.repo {
             Some(repo) => workspaces
@@ -1573,7 +1605,21 @@ impl Runtime {
         let spec = lookup_language(language_id)
             .ok_or_else(|| anyhow!("unsupported language {language_id}"))?;
 
-        let source = fs::read_to_string(&canonical_path)
+        #[cfg(unix)]
+        let mut source_file = lock_current_source(&canonical_path, Duration::from_secs(30))?;
+        #[cfg(not(unix))]
+        let (_directory_lease, mut source_file) = {
+            // A stable lock for this physical directory coordinates every catalog
+            // across renames, using one sidecar regardless of the number of files.
+            let directory = canonical_path.parent().context("source has no parent")?;
+            let lease = crate::maintenance::FileLease::acquire(
+                directory.join(".tsindex-source-edit.lock"),
+                Duration::from_secs(30),
+            )?;
+            (lease, fs::File::open(&canonical_path)?)
+        };
+        let mut source = String::new();
+        std::io::Read::read_to_string(&mut source_file, &mut source)
             .with_context(|| format!("failed to read {}", args.file))?;
         let original_has_error = parse_tree(&spec, source.as_bytes())?
             .root_node()
@@ -2708,17 +2754,25 @@ impl Runtime {
             .as_deref()
             .map(|p| build_path_filter(p, &workspaces))
             .transpose()?;
-        // A never-indexed root remains queryable through the live walk. A ready
-        // index supplies candidates without traversing unrelated directories.
-        let conn = if self.db_path.exists() {
-            let conn = crate::overlay::read_connection(&self.db_path)?;
-            if (table_exists(&conn, "files")?
-                || crate::overlay::table_exists(&conn, "overlay_meta")?)
-                && ensure_index_ready(&conn).is_ok()
-            {
-                Some(conn)
-            } else {
-                None
+        // The owner prepares the request before this process opens its SQLite
+        // snapshot. A different owner can publish a different set of paths in
+        // that window. Use only the certified publication for indexed candidates.
+        let managed_candidates = self.force_query_walk || self.read_publication.is_some();
+        let conn = if !self.force_query_walk && self.db_path.exists() {
+            match crate::overlay::read_connection(&self.db_path) {
+                Ok(conn)
+                    if self.check_read_publication(&conn).is_ok()
+                        && (table_exists(&conn, "files")?
+                            || crate::overlay::table_exists(&conn, "overlay_meta")?)
+                        && ensure_index_ready(&conn).is_ok() =>
+                {
+                    Some(conn)
+                }
+                Ok(_) => None,
+                // A replacement can also remove the old overlay base between
+                // preparation and opening. Live source remains available.
+                Err(_) if managed_candidates => None,
+                Err(error) => return Err(error),
             }
         } else {
             None
@@ -2752,9 +2806,24 @@ impl Runtime {
             if truncated || timed_out || compiled.is_empty() {
                 break;
             }
+            // Certified builds and their walk fallback share a language policy.
+            // Explicit CLI filters take precedence over workspace defaults.
+            let allowed = (managed_candidates
+                && (!self.languages.is_empty() || !workspace.languages.is_empty()))
+            .then(|| self.allowed_languages(&workspace))
+            .transpose()?;
+            let permits = |language: &str| {
+                allowed
+                    .as_ref()
+                    .is_none_or(|map| map.contains_key(language))
+            };
             let mut candidates = Vec::new();
             if let Some(conn) = &conn {
-                let mut language_ids = compiled.keys().copied().collect::<Vec<_>>();
+                let mut language_ids = compiled
+                    .keys()
+                    .copied()
+                    .filter(|language| permits(language))
+                    .collect::<Vec<_>>();
                 language_ids.sort();
                 for language in language_ids {
                     let mut stmt = conn.prepare("SELECT f.path FROM files f JOIN repos r ON r.id = f.repo_id WHERE r.name = ?1 AND f.language = ?2 ORDER BY f.path")?;
@@ -2786,6 +2855,7 @@ impl Runtime {
                     filter_matched = true;
                     if let Some(language) = detect_language_from_file(&workspace.root, &path)?
                         && compiled.contains_key(language)
+                        && permits(language)
                     {
                         candidates.push((path, relative, language.to_string()));
                     }
@@ -5492,6 +5562,51 @@ fn line_terminator(source: &str) -> &'static str {
     if crlf > lf { "\r\n" } else { "\n" }
 }
 
+/// Hold the inode that supplies the edit's input until its replacement is
+/// published. A waiter can acquire an already-replaced inode: in that case
+/// only the current pathname's inode can serialize it with the next writer.
+#[cfg(unix)]
+fn lock_current_source(path: &Path, timeout: Duration) -> Result<fs::File> {
+    use std::fs::TryLockError;
+    use std::os::unix::fs::MetadataExt;
+
+    let deadline = Instant::now() + timeout;
+    let open = || {
+        // Some network filesystems need a writable descriptor for an exclusive
+        // advisory lock. Local filesystems also allow locking a readable file
+        // whose directory permits atomic replacement.
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .or_else(|error| match error.kind() {
+                std::io::ErrorKind::PermissionDenied => fs::File::open(path),
+                _ => Err(error),
+            })
+            .with_context(|| format!("failed to open source {}", path.display()))
+    };
+    let mut file = open()?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                let locked = file.metadata()?;
+                let current = fs::metadata(path)?;
+                if (locked.dev(), locked.ino()) == (current.dev(), current.ino()) {
+                    return Ok(file);
+                }
+                file = open()?;
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            Err(TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("failed to lock {}", path.display()));
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!("source edit is busy at {}; retry shortly", path.display());
+        }
+    }
+}
+
 /// Open a fresh temp file next to `target` with `create_new`, so an existing
 /// path (in particular a symlink planted at a guessable name) is refused
 /// rather than followed. Returns the path for the later rename/cleanup.
@@ -6206,6 +6321,106 @@ mod tests {
             TsIndexConfig::default(),
             Vec::new(),
         )
+    }
+
+    #[test]
+    fn prepared_reader_checks_its_own_transaction_after_interrupted_and_replaced_publications()
+    -> Result<()> {
+        let dir = tempdir()?;
+        let mut prepared = unfiltered_runtime(dir.path());
+        fs::write(dir.path().join("old.py"), "def published():\n    pass\n")?;
+        prepared.build(true, None)?;
+        prepared.read_publication =
+            Some(crate::maintenance::certified_publication(&prepared).unwrap());
+        let original = prepared.open_read_conn()?;
+        let db = Connection::open(&prepared.db_path)?;
+        let generation: i64 =
+            db.query_row("SELECT generation FROM index_state", [], |r| r.get(0))?;
+        // Standalone and older writers commit file changes in batches before
+        // the generation advance. A failed scan can clear refreshing without
+        // advancing the counter; its partially rewritten rows must stay hidden.
+        db.execute_batch(
+            "UPDATE index_state SET refreshing=1;
+            DELETE FROM files;
+            UPDATE index_state SET refreshing=0;",
+        )?;
+        assert!(
+            prepared
+                .open_read_conn()
+                .unwrap_err()
+                .is::<crate::maintenance::PublicationChanged>()
+        );
+        let rows: i64 =
+            original.query_row("SELECT count(*) FROM files WHERE path='old.py'", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(rows, 1, "the already-open WAL reader kept its publication");
+        drop(original);
+        // A recovered database may revisit the old numeric generation. Its
+        // new witness still distinguishes the completed publication.
+        db.execute("UPDATE index_state SET generation=?1", [generation - 1])?;
+        let fresh = unfiltered_runtime(dir.path());
+        fresh.build(true, None)?;
+        let replayed: i64 = db.query_row("SELECT generation FROM index_state", [], |r| r.get(0))?;
+        assert_eq!(replayed, generation);
+        assert!(
+            prepared
+                .open_read_conn()
+                .unwrap_err()
+                .is::<crate::maintenance::PublicationChanged>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_query_walks_its_own_policy_across_incompatible_publications() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().canonicalize()?;
+        fs::write(root.join("kept.py"), "def kept(): pass\n")?;
+        fs::write(root.join("hidden.py"), "def hidden(): pass\n")?;
+        fs::write(root.join("elsewhere.js"), "function elsewhere() {}\n")?;
+        let our_ignores = root.join("our.ignore");
+        fs::write(&our_ignores, "hidden.py\n")?;
+        let their_ignores = root.join("their.ignore");
+        fs::write(&their_ignores, "kept.py\nnew.py\n")?;
+
+        let mut ours = unfiltered_runtime(&root);
+        ours.config.languages.include = vec!["python".into()];
+        ours.config.ignore.extra = vec![our_ignores.display().to_string()];
+        ours.build(false, None)?;
+        crate::maintenance::register_primary(&ours, false);
+        let mut theirs = unfiltered_runtime(&root);
+        theirs.config.ignore.extra = vec![their_ignores.display().to_string()];
+        let sessions = crate::worktrees::Runtimes::new(ours);
+
+        let names = |prepared: &Runtime| -> Result<Vec<String>> {
+            // The managed owner and worker exchange this snapshot descriptor over IPC.
+            let worker: Runtime = serde_json::from_slice(&serde_json::to_vec(prepared)?)?;
+            let args = serde_json::from_value(serde_json::json!({
+                "languages": ["python", "javascript"], "query": "(identifier) @name"
+            }))?;
+            let mut captures: Vec<_> = worker
+                .query(args)?
+                .captures
+                .into_iter()
+                .map(|c| c.text)
+                .collect();
+            captures.sort();
+            Ok(captures)
+        };
+        let (prepared, _) = sessions.resolve_live_query(None)?;
+        fs::write(root.join("new.py"), "def newly_arrived(): pass\n")?;
+        // A matching publication still serves its indexed path set without rescanning.
+        assert_eq!(names(&prepared)?, ["kept"]);
+
+        // A second writer changes the shared DB after the first owner prepared
+        // its worker. The stale token and the subsequent incompatible marker
+        // must both fall back to the first caller's files and language filter.
+        theirs.build(false, None)?;
+        assert_eq!(names(&prepared)?, ["kept", "newly_arrived"]);
+        let (incompatible, _) = sessions.resolve_live_query(None)?;
+        assert_eq!(names(&incompatible)?, ["kept", "newly_arrived"]);
+        Ok(())
     }
 
     /// B2: a configured repo whose clone is temporarily missing keeps its rows.

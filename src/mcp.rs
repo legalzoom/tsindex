@@ -23,14 +23,14 @@ use crate::index::{
 use crate::worktrees::Runtimes;
 
 #[derive(Default)]
-struct TransportCancellation {
+pub(crate) struct TransportCancellation {
     stopped: AtomicBool,
     #[cfg(unix)]
     wake: Option<Mutex<std::os::unix::net::UnixStream>>,
 }
 
 impl TransportCancellation {
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         if !self.stopped.swap(true, Ordering::AcqRel) {
             #[cfg(unix)]
             if let Some(wake) = &self.wake {
@@ -44,15 +44,15 @@ impl TransportCancellation {
 }
 
 #[cfg(unix)]
-struct CancellableStdin {
+pub(crate) struct CancellableStdin {
     input: io::BufReader<fs::File>,
     wake: std::os::unix::net::UnixStream,
-    cancellation: Arc<TransportCancellation>,
+    pub(crate) cancellation: Arc<TransportCancellation>,
 }
 
 #[cfg(unix)]
 impl CancellableStdin {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         use std::os::fd::AsFd;
         let input = io::stdin().as_fd().try_clone_to_owned()?;
         let (wake, notify) = std::os::unix::net::UnixStream::pair()?;
@@ -133,6 +133,13 @@ impl BufRead for CancellableStdin {
 
 pub fn serve_mcp(runtime: Runtime) -> Result<()> {
     spawn_parent_watchdog()?;
+    serve_mcp_worker(&Runtimes::new(runtime))
+}
+
+/// Serve MCP over stdio without spawning a per-process parent-PID watchdog.
+/// Used by orchestrator-managed per-session worker processes whose lifecycle
+/// is supervised directly by the daemon.
+pub(crate) fn serve_mcp_worker(runtime: &dyn ToolResolver) -> Result<()> {
     let stdout = io::stdout();
     #[cfg(unix)]
     let input = CancellableStdin::new()?;
@@ -144,27 +151,26 @@ pub fn serve_mcp(runtime: Runtime) -> Result<()> {
     let input = io::BufReader::new(io::stdin());
     #[cfg(not(unix))]
     let cancellation = Arc::new(TransportCancellation::default());
-    serve_mcp_io(&runtime, input, stdout, cancellation)
+    serve_mcp_io(runtime, input, stdout, cancellation)
 }
 
 /// The stdio JSON-RPC loop, split from `serve_mcp` so tests can drive it with
 /// an in-memory reader/writer.
 fn serve_mcp_io(
-    runtime: &Runtime,
+    runtime: &dyn ToolResolver,
     input: impl BufRead,
     output: impl Write + Send,
     cancellation: Arc<TransportCancellation>,
 ) -> Result<()> {
-    let runtimes = Runtimes::new(runtime.clone());
     serve_mcp_transport(
         input,
         output,
-        |line| handle_json_rpc_line(&runtimes, line),
+        |line| handle_json_rpc_line(runtime, line),
         cancellation,
     )
 }
 
-const MAX_CONCURRENT_REQUESTS: usize = 4;
+pub(crate) const MAX_CONCURRENT_REQUESTS: usize = 4;
 const MAX_QUEUED_REQUESTS: usize = 16;
 
 /// Keep wire framing separate from tool dispatch so transports can schedule a
@@ -253,9 +259,9 @@ pub fn spawn_parent_watchdog() -> Result<()> {
     crate::lifecycle::spawn_session_handler(None)
 }
 
-fn handle_json_rpc_line(runtime: &Runtimes, line: &str) -> Result<Option<Value>> {
+fn handle_json_rpc_line(runtime: &dyn ToolResolver, line: &str) -> Result<Option<Value>> {
     Ok(match serde_json::from_str::<Value>(line) {
-        Ok(request) => handle_request_with_runtimes(runtime, request)?,
+        Ok(request) => handle_resolved_request(runtime, request)?,
         Err(error) => Some(json_rpc_error(
             None,
             -32700,
@@ -756,6 +762,10 @@ pub fn handle_request(runtime: &Runtime, request: Value) -> Result<Option<Value>
 }
 
 pub fn handle_request_with_runtimes(runtime: &Runtimes, request: Value) -> Result<Option<Value>> {
+    handle_resolved_request(runtime, request)
+}
+
+fn handle_resolved_request(runtime: &dyn ToolResolver, request: Value) -> Result<Option<Value>> {
     let id = request.get("id").cloned();
     let Some(method) = request.get("method").and_then(Value::as_str) else {
         return Ok(Some(json_rpc_error(id, -32600, "missing method")));
@@ -912,8 +922,8 @@ impl std::error::Error for InvalidParams {}
 /// Deserialize tool arguments, tagging failures as [`InvalidParams`]. Only the
 /// parse is tagged — a later `to_value` serialization fault is a genuine
 /// server error and must keep its internal-error code.
-fn tool_args<T: DeserializeOwned>(arguments: Value) -> Result<T> {
-    serde_json::from_value(arguments).map_err(|error| InvalidParams(error.to_string()).into())
+fn tool_args<T: DeserializeOwned>(arguments: &Value) -> Result<T> {
+    T::deserialize(arguments).map_err(|error| InvalidParams(error.to_string()).into())
 }
 
 /// True when the failure was the caller's fault (bad arguments).
@@ -921,36 +931,71 @@ fn is_invalid_params(error: &anyhow::Error) -> bool {
     error.downcast_ref::<InvalidParams>().is_some()
 }
 
-fn call_tool(
-    runtimes: &Runtimes,
+/// Only checkout selection and freshness belong to the shared index owner.
+/// Each session executes the actual query or edit in its own process.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct PreparedTool {
+    runtime: Runtime,
+    repo: Option<String>,
+    aliases: std::collections::HashMap<String, String>,
+}
+
+pub(crate) trait ToolResolver: Sync {
+    fn prepare(&self, repo: Option<&str>, live_query: bool) -> Result<PreparedTool>;
+}
+
+impl ToolResolver for Runtimes {
+    fn prepare(&self, repo: Option<&str>, live_query: bool) -> Result<PreparedTool> {
+        let (runtime, repo) = if live_query {
+            self.resolve_live_query(repo)?
+        } else {
+            self.resolve(repo)?
+        };
+        let aliases = self.repo_aliases(&runtime)?;
+        Ok(PreparedTool {
+            runtime,
+            repo,
+            aliases,
+        })
+    }
+}
+
+fn call_tool<R: ToolResolver + ?Sized>(
+    runtimes: &R,
     name: &str,
     mut arguments: Value,
     writable: bool,
 ) -> Result<Value> {
-    let repo = match arguments.get("repo") {
+    let selector = match arguments.get("repo") {
         None | Some(Value::Null) => None,
-        Some(Value::String(repo)) => Some(repo.as_str()),
+        Some(Value::String(repo)) => Some(repo.clone()),
         Some(_) => return Err(InvalidParams("repo must be a string".into()).into()),
     };
-    // Live primary queries must reach their unready-index fallback without
-    // waiting for a full refresh of unrelated sources. Indexed and editing
-    // tools still establish freshness through the ordinary resolver.
-    let (runtime, repo) = if name == "query" {
-        runtimes.resolve_live_query(repo)?
-    } else {
-        runtimes.resolve(repo)?
-    };
-    if let Some(repo) = repo {
-        arguments["repo"] = Value::String(repo);
+    // Two sessions may repeatedly publish opposite policies to one database.
+    // Retry only a publication conflict; edits must execute at most once.
+    const MAX_ATTEMPTS: usize = 4;
+    for _ in 0..MAX_ATTEMPTS {
+        let mut attempt = || -> Result<Value> {
+            let prepared = runtimes.prepare(selector.as_deref(), name == "query")?;
+            if let Some(repo) = prepared.repo {
+                arguments["repo"] = Value::String(repo);
+            }
+            let mut result = dispatch_tool(&prepared.runtime, name, &arguments, writable)?;
+            if !prepared.aliases.is_empty() {
+                rewrite_repo_names(&mut result, &prepared.aliases);
+            }
+            Ok(result)
+        };
+        match attempt() {
+            Err(e)
+                if name != "replace_symbol" && e.is::<crate::maintenance::PublicationChanged>() =>
+            {
+                continue;
+            }
+            result => return result,
+        }
     }
-    let mut result = dispatch_tool(&runtime, name, arguments, writable)?;
-    // Keep returned repo identifiers usable as inputs even when a basename
-    // collision disambiguates an existing index's stored repo name.
-    let aliases = runtimes.repo_aliases(&runtime)?;
-    if !aliases.is_empty() {
-        rewrite_repo_names(&mut result, &aliases);
-    }
-    Ok(result)
+    Err(crate::maintenance::PublicationChanged.into())
 }
 
 fn rewrite_repo_names(value: &mut Value, aliases: &std::collections::HashMap<String, String>) {
@@ -974,7 +1019,12 @@ fn rewrite_repo_names(value: &mut Value, aliases: &std::collections::HashMap<Str
     }
 }
 
-fn dispatch_tool(runtime: &Runtime, name: &str, arguments: Value, writable: bool) -> Result<Value> {
+fn dispatch_tool(
+    runtime: &Runtime,
+    name: &str,
+    arguments: &Value,
+    writable: bool,
+) -> Result<Value> {
     let result = match name {
         "get_symbol" => {
             let args: GetSymbolArgs = tool_args(arguments)?;
@@ -1233,7 +1283,7 @@ fn global_repo_dir(root: &Path) -> PathBuf {
 
 /// `~/.tsindex`, or `$TSINDEX_HOME` when set so tests and CI can point the
 /// telemetry sink at a scratch directory instead of the developer's home.
-fn tsindex_home() -> PathBuf {
+pub(crate) fn tsindex_home() -> PathBuf {
     tsindex_home_from(std::env::var_os("TSINDEX_HOME"))
 }
 
@@ -1741,7 +1791,7 @@ fn file_mentions_tsindex(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn home_path(relative: &str) -> PathBuf {
+pub(crate) fn home_path(relative: &str) -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
@@ -3541,7 +3591,7 @@ mod tests {
 
         let mut output = Vec::new();
         serve_mcp_io(
-            &runtime,
+            &Runtimes::new(runtime),
             io::Cursor::new(input),
             &mut output,
             Arc::new(TransportCancellation::default()),

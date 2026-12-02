@@ -315,16 +315,43 @@ struct ProxyStdout {
     mode: OutputMode,
 }
 
-// `libc::PIPE_BUF` is `c_int` on illumos/Solaris and `usize` elsewhere.
-#[allow(clippy::unnecessary_cast)]
-const PIPE_BUF: usize = libc::PIPE_BUF as usize;
+// POSIX guarantees PIPE_BUF is at least 512 bytes.
+const POSIX_PIPE_BUF: usize = 512;
+
+fn pipe_buf_limit(fd: BorrowedFd<'_>) -> usize {
+    // Query the descriptor's atomic write threshold via fpathconf so Unix
+    // targets without `libc::PIPE_BUF` (such as Haiku and GNU/Hurd) build
+    // cleanly without target-specific constant tables.
+    let limit = unsafe { libc::fpathconf(fd.as_raw_fd(), libc::_PC_PIPE_BUF) };
+    usize::try_from(limit)
+        .ok()
+        .filter(|&value| value > 0)
+        .unwrap_or(POSIX_PIPE_BUF)
+}
+
+fn tty_path(fd: BorrowedFd<'_>) -> Result<PathBuf, i32> {
+    const MAX_TTY_NAME_BYTES: usize = 64 * 1024;
+    let mut buf = vec![0 as libc::c_char; 1024];
+    loop {
+        let rc = unsafe { libc::ttyname_r(fd.as_raw_fd(), buf.as_mut_ptr(), buf.len()) };
+        if rc == 0 {
+            let name = unsafe { CStr::from_ptr(buf.as_ptr()) };
+            return Ok(PathBuf::from(OsStr::from_bytes(name.to_bytes())));
+        }
+        if rc == libc::ERANGE && buf.len() < MAX_TTY_NAME_BYTES {
+            buf.resize((buf.len() * 2).min(MAX_TTY_NAME_BYTES), 0);
+            continue;
+        }
+        return Err(rc);
+    }
+}
 
 enum OutputMode {
     Write,
     Socket,
     #[cfg(any(target_os = "macos", target_os = "aix", test))]
     PollStream,
-    PollPipe,
+    PollPipe(usize),
 }
 
 #[cfg(any(target_os = "macos", target_os = "aix", test))]
@@ -400,23 +427,19 @@ impl ProxyStdout {
                     mode: OutputMode::Write,
                 });
             }
-            OutputMode::PollPipe
+            OutputMode::PollPipe(pipe_buf_limit(file.as_fd()))
         } else if file.is_terminal() {
             // A terminal can stop accepting output after poll (e.g. flow control).
             // Give the relay its own nonblocking open of the same terminal device.
-            let mut name = [0; libc::PATH_MAX as usize];
-            let rc = unsafe { libc::ttyname_r(file.as_raw_fd(), name.as_mut_ptr(), name.len()) };
-            if rc != 0 {
-                return Err(io::Error::new(
+            let path = tty_path(file.as_fd()).map_err(|rc| {
+                io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!(
                         "cannot resolve stdout terminal; use a pipe ({})",
                         io::Error::from_raw_os_error(rc)
                     ),
-                ));
-            }
-            let name = unsafe { CStr::from_ptr(name.as_ptr()) };
-            let path = Path::new(OsStr::from_bytes(name.to_bytes()));
+                )
+            })?;
             // Opening a PTY master device can allocate a different terminal.
             if path
                 .file_name()
@@ -427,7 +450,7 @@ impl ProxyStdout {
                     "use a terminal slave or a pipe for MCP stdout",
                 ));
             }
-            let private = reopen_output(path, &metadata).map_err(|error| {
+            let private = reopen_output(&path, &metadata).map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!("cannot reopen stdout terminal; use a pipe ({error})"),
@@ -461,11 +484,11 @@ impl ProxyStdout {
     fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let bytes = match self.mode {
             OutputMode::Write => return self.file.write(bytes),
-            OutputMode::PollPipe => {
+            OutputMode::PollPipe(pipe_buf) => {
                 // MCP dedicates this pipe's byte stream to one writer. With no
                 // competing writer, Linux and Darwin leave at least PIPE_BUF
                 // bytes available after write readiness and a read only frees more.
-                let chunk = self.writable_prefix(bytes, PIPE_BUF)?;
+                let chunk = self.writable_prefix(bytes, pipe_buf)?;
                 return self.file.write(chunk);
             }
             OutputMode::Socket => bytes,
@@ -726,12 +749,13 @@ mod tests {
 
         // Exercise the no-procfs path on Linux too. Poll guarantees no more
         // than one atomic write. A larger blocking write could strand teardown.
+        let pipe_buf = pipe_buf_limit(writer.as_fd());
         let mut stdout = ProxyStdout {
             file: File::from(writer.as_fd().try_clone_to_owned()?),
-            mode: OutputMode::PollPipe,
+            mode: OutputMode::PollPipe(pipe_buf),
         };
-        let chunk = vec![0; PIPE_BUF * 2];
-        assert_eq!(stdout.try_write(&chunk)?, PIPE_BUF);
+        let chunk = vec![0; pipe_buf * 2];
+        assert_eq!(stdout.try_write(&chunk)?, pipe_buf);
         let cancel = AtomicBool::new(true);
         while stdout.relay(&chunk, &cancel)? {}
         assert_eq!(flags(&writer), before);

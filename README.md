@@ -607,9 +607,10 @@ For socket-backed MCP stdout, use a connected stream socket. On macOS, a
 message-oriented socket such as a datagram socket must already be nonblocking.
 The proxy preserves the launcher's descriptor flags.
 
-Normal stdin EOF drains accepted requests. Explicit termination uses a bounded
-shutdown deadline independently of worker pipe progress, then terminates and
-reaps the worker. Linux and manual foreground daemons also clear its owned
+Normal stdin EOF drains accepted requests while the worker runs; once the
+worker exits, each successful write renews a 5-second drain deadline. Explicit
+termination uses a bounded shutdown deadline independently of worker pipe
+progress, then terminates and reaps the worker. Linux and manual foreground daemons also clear its owned
 process group. Socket-activated macOS workers remain in launchd's job group
 for cleanup on daemon failure, with direct child termination per session.
 Current MCP workers run their operations in-process. A helper that creates a
@@ -619,8 +620,10 @@ the cgroup backstop. Manual daemons rely on their own process supervision.
 Session summaries are paginated. Worker diagnostics retain up to 16 KiB per
 session. Managed MCP frames have a
 16 MiB byte limit, and worker initialization has a 120-second deadline. A
-managed proxy closes a stream after 30 seconds without write progress, and
-detects daemon hangup while stdout is blocked.
+managed proxy closes a stream after 30 seconds without write progress and
+detects daemon hangup while stdout is blocked, while the daemon still enforces
+its 5-second post-exit drain deadline—a stalled stdout reader can lose buffered
+replies (`drain_timeout`) even before the proxy's 30-second timeout.
 
 Direct MCP, managed MCP, `serve --http --session-pid`, and
 `watch --session-pid` check owner process identity. Linux inspects process

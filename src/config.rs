@@ -218,7 +218,7 @@ impl TsIndexConfig {
             use std::os::unix::fs::OpenOptionsExt;
             existing.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
         }
-        let existing_permissions = match existing.open(&target) {
+        let existing_target = match existing.open(&target) {
             Ok(file) => {
                 let meta = file.metadata()?;
                 anyhow::ensure!(
@@ -236,7 +236,7 @@ impl TsIndexConfig {
                     "cannot atomically update hard-linked config {}; use symlinks to one shared config",
                     target.display()
                 );
-                Some(meta.permissions())
+                Some((file, meta))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
@@ -279,8 +279,9 @@ impl TsIndexConfig {
         let result = (|| -> Result<()> {
             file.write_all(raw.as_bytes())?;
             file.sync_all()?;
-            if let Some(permissions) = existing_permissions {
-                file.set_permissions(permissions)?;
+            if let Some((existing_file, existing_meta)) = existing_target {
+                preserve_existing_metadata(&existing_file, &existing_meta, &file, &target)?;
+                drop(existing_file);
             }
             drop(file);
             match fs::rename(&temporary, &target) {
@@ -315,6 +316,190 @@ pub fn config_path(root: &Path) -> PathBuf {
 
 pub fn db_path(root: &Path) -> PathBuf {
     root.join(".tsindex").join("index.db")
+}
+
+#[cfg(unix)]
+fn preserve_ownership(
+    temporary: &fs::File,
+    expected_uid: u32,
+    expected_gid: u32,
+    target: &Path,
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let temp_meta = temporary.metadata()?;
+    let need_uid = temp_meta.uid() != expected_uid;
+    let need_gid = temp_meta.gid() != expected_gid;
+    if !need_uid && !need_gid {
+        return Ok(());
+    }
+    // `uid_t`/`gid_t` are `i32` or `u16` on some Unix targets and `u32` on others.
+    #[allow(clippy::unnecessary_cast)]
+    let uid = if need_uid {
+        expected_uid as libc::uid_t
+    } else {
+        (-1_i32) as libc::uid_t
+    };
+    #[allow(clippy::unnecessary_cast)]
+    let gid = if need_gid {
+        expected_gid as libc::gid_t
+    } else {
+        (-1_i32) as libc::gid_t
+    };
+    if unsafe { libc::fchown(temporary.as_raw_fd(), uid, gid) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "cannot preserve ownership ({expected_uid}:{expected_gid}) on {}; leaving existing config unchanged",
+                target.display()
+            )
+        });
+    }
+    let updated_meta = temporary.metadata()?;
+    anyhow::ensure!(
+        updated_meta.uid() == expected_uid && updated_meta.gid() == expected_gid,
+        "cannot preserve ownership ({expected_uid}:{expected_gid}) on {}; leaving existing config unchanged",
+        target.display()
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn preserve_linux_posix_acl(
+    existing: &fs::File,
+    temporary: &fs::File,
+    target: &Path,
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    const ACL_XATTR: &std::ffi::CStr = c"system.posix_acl_access";
+    let mut buf = Vec::new();
+    loop {
+        let size = unsafe {
+            libc::fgetxattr(
+                existing.as_raw_fd(),
+                ACL_XATTR.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if size < 0 {
+            let error = std::io::Error::last_os_error();
+            let raw = error.raw_os_error();
+            if raw == Some(libc::ENODATA)
+                || raw == Some(libc::ENOTSUP)
+                || raw == Some(libc::EOPNOTSUPP)
+            {
+                return Ok(());
+            }
+            return Err(error).with_context(|| {
+                format!(
+                    "cannot inspect ACL metadata on {}; leaving existing config unchanged",
+                    target.display()
+                )
+            });
+        }
+        if size == 0 {
+            return Ok(());
+        }
+        buf.resize(size as usize, 0u8);
+        let read = unsafe {
+            libc::fgetxattr(
+                existing.as_raw_fd(),
+                ACL_XATTR.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if read < 0 {
+            let error = std::io::Error::last_os_error();
+            let raw = error.raw_os_error();
+            if raw == Some(libc::ERANGE) {
+                continue;
+            }
+            if raw == Some(libc::ENODATA)
+                || raw == Some(libc::ENOTSUP)
+                || raw == Some(libc::EOPNOTSUPP)
+            {
+                return Ok(());
+            }
+            return Err(error).with_context(|| {
+                format!(
+                    "cannot read ACL metadata on {}; leaving existing config unchanged",
+                    target.display()
+                )
+            });
+        }
+        buf.truncate(read as usize);
+        break;
+    }
+    if unsafe {
+        libc::fsetxattr(
+            temporary.as_raw_fd(),
+            ACL_XATTR.as_ptr(),
+            buf.as_ptr().cast(),
+            buf.len(),
+            0,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "cannot preserve ACL metadata on {}; leaving existing config unchanged",
+                target.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+fn preserve_existing_metadata(
+    existing: &fs::File,
+    existing_meta: &fs::Metadata,
+    temporary: &fs::File,
+    target: &Path,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Restore ownership while the temporary file is still private (0o600),
+        // before widening mode bits or copying ACL entries.
+        preserve_ownership(temporary, existing_meta.uid(), existing_meta.gid(), target)?;
+    }
+
+    temporary.set_permissions(existing_meta.permissions())?;
+
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd;
+
+        if unsafe {
+            libc::fcopyfile(
+                existing.as_raw_fd(),
+                temporary.as_raw_fd(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_ACL,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "cannot preserve ACL metadata on {}; leaving existing config unchanged",
+                    target.display()
+                )
+            });
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        preserve_linux_posix_acl(existing, temporary, target)?;
+    }
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    let _ = (existing, target);
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -503,6 +688,119 @@ mod tests {
         assert!(config.write(&loop_root).is_err());
         assert!(fs::symlink_metadata(&loop_a)?.file_type().is_symlink());
 
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_write_preserves_group_and_rejects_unpreservable_ownership() -> Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // Create under /tmp so on BSD/macOS the directory group (typically wheel)
+        // differs from a supplementary group such as staff or admin.
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let root = dir.path().to_path_buf();
+        let mut config = TsIndexConfig::default();
+        let path = config.write(&root)?;
+        let dir_gid = fs::metadata(root.join(".tsindex"))?.gid();
+
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut groups = if count > 0 {
+            let mut gids = vec![0 as libc::gid_t; count as usize];
+            let got = unsafe { libc::getgroups(gids.len() as libc::c_int, gids.as_mut_ptr()) };
+            if got > 0 {
+                gids.truncate(got as usize);
+                gids
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let egid = unsafe { libc::getegid() };
+        if !groups.contains(&egid) {
+            groups.push(egid);
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        if let Some(alt_gid) = groups
+            .iter()
+            .copied()
+            .map(|gid| gid as u32)
+            .find(|&gid| gid != dir_gid)
+        {
+            let file = fs::OpenOptions::new().write(true).open(&path)?;
+            #[allow(clippy::unnecessary_cast)]
+            let rc = unsafe {
+                libc::fchown(
+                    file.as_raw_fd(),
+                    (-1_i32) as libc::uid_t,
+                    alt_gid as libc::gid_t,
+                )
+            };
+            assert_eq!(rc, 0, "fchown to supplementary group failed");
+            drop(file);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+            assert_eq!(fs::metadata(&path)?.gid(), alt_gid);
+
+            config.root.path = "updated".into();
+            config.write(&root)?;
+            let after = fs::metadata(&path)?;
+            assert_eq!(
+                after.gid(),
+                alt_gid,
+                "atomic config rewrite dropped existing group ownership"
+            );
+            assert_eq!(after.permissions().mode() & 0o777, 0o640);
+        }
+
+        // Unprivileged callers cannot reassign ownership to a different uid;
+        // verify preserve_ownership rejects instead of silently changing ownership.
+        if unsafe { libc::geteuid() } != 0 {
+            let file = fs::OpenOptions::new().write(true).open(&path)?;
+            let meta = file.metadata()?;
+            let foreign_uid = meta.uid().wrapping_add(1);
+            let error = preserve_ownership(&file, foreign_uid, meta.gid(), &path).unwrap_err();
+            assert!(
+                error.to_string().contains("cannot preserve ownership"),
+                "{error:#}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn config_write_preserves_macos_acl() -> Result<()> {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let root = dir.path().to_path_buf();
+        let mut config = TsIndexConfig::default();
+        let path = config.write(&root)?;
+
+        let status = Command::new("/bin/chmod")
+            .args(["+a", "group:staff allow read"])
+            .arg(&path)
+            .status()?;
+        if !status.success() {
+            // Skip if the test volume does not support ACLs.
+            return Ok(());
+        }
+
+        config.root.path = "acl-updated".into();
+        config.write(&root)?;
+
+        let output = Command::new("/bin/ls").args(["-le"]).arg(&path).output()?;
+        assert!(output.status.success());
+        let listing = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            listing.contains("group:staff allow read"),
+            "expected preserved macOS ACL in ls -le output, got:
+{listing}"
+        );
         Ok(())
     }
 }

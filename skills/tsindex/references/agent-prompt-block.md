@@ -3,11 +3,9 @@
 You have access to tsindex MCP tools for code navigation. Use them as the
 primary method for reading and understanding code structure.
 
-ALWAYS pass `repo="<name>"` on every tsindex call. The index spans many repos,
-so an unscoped lookup fans out across all of them and returns a huge,
-mostly-irrelevant blob that wastes tokens. Scope to the repo you are working in
-(the basename of the workspace root). Only omit `repo` if you were explicitly
-told to search across repos.
+Pass the active checkout as `repo="<name>"` on each call. Use its directory
+name or, if names collide, its absolute checkout root. Linked worktrees are
+discovered on demand. Omit `repo` only to search the primary catalog.
 
 Required workflow (replace `<repo>` with the active repo name):
 1. To orient to a file:
@@ -24,7 +22,7 @@ Required workflow (replace `<repo>` with the active repo name):
    `mcp__tsindex__enclosing_symbol(file="path", row=1, col=0, repo="<repo>")`
    - Pass `rows=[...]` to resolve a whole stack trace in one call.
 5. To query code structure:
-   `mcp__tsindex__query(language="typescript", query="...", repo="<repo>")`
+   `mcp__tsindex__query(language="typescript", file_glob="src", query="...", repo="<repo>")`
 6. To orient and read selected bodies in one call:
    `mcp__tsindex__list_file_outline(file="path", include_bodies_for=["name"], repo="<repo>")`
 7. To rewrite a whole named function/class/method without reading the file

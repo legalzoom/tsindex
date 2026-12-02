@@ -64,13 +64,52 @@ The binary lands in `~/.cargo/bin/tsindex`, which rustup already added to your `
 To upgrade later, pull and re-run `cargo install --path . --locked`.
 To remove: `cargo uninstall tsindex`.
 
+## Codex and Claude Code
+
+Configure tsindex as a stdio MCP server in the client. For a Codex
+configuration that follows the session's checkout, add this to
+`~/.codex/config.toml` and use the absolute path to your installed binary:
+
+```toml
+[mcp_servers.tsindex]
+command = "/bin/sh"
+args = ["-c", '''root=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P) || exit; exec /absolute/path/to/tsindex --root "$root" serve --mcp''']
+```
+
+This assumes the client starts MCP in the workspace. For a fixed checkout,
+use the binary as `command` and set `args = ["--root", "/path/to/repo", "serve", "--mcp"]`.
+For Claude Code, register the same direct command from the intended checkout
+with project-local scope:
+
+```bash
+claude mcp add --scope local --transport stdio tsindex -- \
+  /absolute/path/to/tsindex --root /path/to/repo serve --mcp
+```
+
+Replace any existing tsindex entry at the appropriate scope instead of
+registering a second server. Start a new session and verify with
+`mcp__tsindex__list_file_outline` on a known file, passing the checkout name
+as `repo`.
+
+With tsindex 2.0, the client owns the MCP connection and the binary manages
+refresh, watching, and cleanup. Remove legacy lifecycle hooks such as
+`tsindex session end --from-stdin`; keep hooks that only supply code-navigation
+guidance. If you use a shell wrapper to find a Git root, `exec` the binary so
+it can track the launcher, not the temporary shell. Closing a conversation
+does not end a connection that the client keeps open.
+
+Direct MCP runs with the permissions of its launcher. If the client starts
+MCP outside its shell sandbox, configure a sandbox for the MCP executable
+itself. Use `--via-daemon` only for clients explicitly trusted with the daemon's
+filesystem permissions. See [MCP servers and the shared daemon](#mcp-servers-and-the-shared-daemon).
+
 ## Codex skills
 
 This repo includes shareable Codex skills at `skills/tsindex` and
-`skills/goal-tsindex`. They refresh the local index on demand, help configure
-the MCP command, and tell Codex and spawned agents to prefer tsindex MCP tools
-for code navigation. The `goal-tsindex` skill is the same workflow exposed
-through the `/goal-tsindex` alias.
+`skills/goal-tsindex`. They verify the client's MCP connection, help configure
+it when needed, and tell Codex and spawned agents to prefer tsindex for code
+navigation. The `goal-tsindex` skill exposes the same workflow through the
+`/goal-tsindex` alias.
 
 Install or update the skills locally:
 
@@ -82,10 +121,10 @@ cp -R skills/goal-tsindex "$skills_dir/"
 ```
 
 Start a new Codex session after installing so the skill metadata is loaded.
-Then invoke `$tsindex` or `/goal-tsindex` from a repo, or from `~/dev` for a
-multi-repo catalog. Set `TSINDEX_DEV_ROOT` if your multi-repo root lives
-somewhere other than `~/dev`. The skills expect the `tsindex` binary on `PATH`;
-set `TSINDEX_BIN` if you keep the binary somewhere else.
+Then invoke `$tsindex` or `/goal-tsindex` from a repo. For explicit catalog
+setup, run the bundled startup script from `~/dev` or set `TSINDEX_DEV_ROOT` to
+another catalog root and run it there. The script finds `tsindex` on `PATH`
+or in `~/.cargo/bin`; set `TSINDEX_BIN` to override it.
 
 ### RTK alongside tsindex
 
@@ -104,8 +143,9 @@ For a multi-repo catalog, point `--root` at the catalog root (for example
 dashboard's Adoption panel also reports whether repo-local or home RTK config is
 present and shows the matching tsindex MCP command for the current root.
 
-The skill startup scripts do not install persistent watchers. By default they
-run `tsindex --root <target> update` as an eager warm-up and exit.
+The optional skill startup scripts do not install persistent watchers. By
+default they run `tsindex --root <target> update` and exit. Normal MCP startup
+does not require this warm-up.
 `tsindex --root <target> serve --mcp` coordinates an in-process watcher with
 other servers using the same index and configuration. One owner receives
 filesystem notifications; every automatic server also reconciles on demand

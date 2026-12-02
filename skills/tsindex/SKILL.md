@@ -1,120 +1,79 @@
 ---
 name: tsindex
-description: Start, refresh, and use the local tsindex code-navigation index from Codex. Use when the user invokes $tsindex, asks to enable tsindex, start the tsindex MCP/code navigation server, explicitly watch the current repository, index all repositories under ~/dev, troubleshoot stale or missing tsindex results, or wants Codex and spawned agents to use mcp__tsindex__ tools for structural code reading instead of broad file reads.
+description: Use and verify tsindex MCP for structural code navigation in Codex. Use for $tsindex, client setup, explicit catalog setup or refresh, and troubleshooting stale or missing tsindex results.
 ---
 
 # tsindex
 
-Use this skill to prepare tsindex for the current working area and put
-tsindex-first code-reading rules into the session.
+## Use the client's MCP connection
 
-This skill is generic for Codex. It does not use product-specific paths and
-does not assume any fixed repository list.
-
-## Startup
-
-Run the bundled startup script from the current shell context:
+Verify the current connection first. For a working server, skip startup
+scripts: tsindex 2.0 refreshes and coordinates watching automatically.
+Codex owns the stdio connection and starts this command:
 
 ```bash
-skill_root="${CODEX_HOME:-$HOME/.codex}/skills/tsindex"
-bash "$skill_root/scripts/start-tsindex.sh"
+tsindex --root <checkout-or-catalog> serve --mcp
 ```
 
-The script resolves the target this way:
+Use the enclosing Git checkout as the root unless the session intentionally
+uses a configured multi-repo catalog. A shell wrapper that locates the root
+should `exec` the binary so the server can track its launcher. No lifecycle
+hook is required: the binary exits when the connection or its owner ends.
+Remove old hooks that invoke `tsindex session end --from-stdin` when migrating.
+If the client launches MCP outside its shell sandbox, configure a sandbox
+for the MCP executable itself.
 
-- If the current directory matches `${TSINDEX_DEV_ROOT:-$HOME/dev}` (defaults to
-  `~/dev`), configure a multi-repo catalog at that path by discovering every
-  immediate child directory with a `.git/` folder. Set `TSINDEX_DEV_ROOT` to
-  point at a different catalog root.
-- Otherwise, use the current Git repository root from
-  `git rev-parse --show-toplevel`; if the directory is not in a Git repo, use
-  the current directory.
+The optional shared user daemon is for explicitly trusted clients only.
+`serve --mcp --via-daemon` uses the daemon's filesystem permissions, including
+for `replace_symbol` writes. Compatible connections share a warm index and
+watcher but have separate MCP workers. Use `tsindex daemon status` and
+`tsindex daemon sessions` to inspect an existing daemon. If its endpoint is
+unavailable, managed MCP fails instead of falling back to direct. Do not
+switch a sandboxed client to the login daemon to work around restrictions.
 
-The script initializes or refreshes `.tsindex/config.toml`, runs an on-demand
-index refresh as an eager warm-up, and exits:
+If MCP is missing or points at the wrong root, inspect the client registration.
+A shell command cannot attach a server to the running Codex session. Update
+the configuration with user approval, then open a new session.
+
+## Explicit catalog setup or CLI refresh
+
+Run `scripts/start-tsindex.sh` from this skill's directory by absolute path,
+with the shell working directory set to the target checkout or catalog:
 
 ```bash
-tsindex --root <target> update
+bash /path/to/this/skill/scripts/start-tsindex.sh
 ```
 
-The startup script refreshes the index on demand and exits. The default
-`serve --mcp` runs directly in its launcher's environment, owns a coordinated
-watcher for its session, and tracks its harness process. Configure this command
-inside the harness's sandbox to retain its filesystem restrictions. For hosts
-that launch MCP outside the shell sandbox, configure an explicit sandbox
-launcher around the MCP command. See the Linux bubblewrap recipe in the
-repository README's "MCP servers and the shared daemon" section.
-
-Trusted unrestricted sessions can opt into the shared user daemon with
-`serve --mcp --via-daemon` after `tsindex daemon install`. This grants the
-session the daemon's filesystem authority, including `replace_symbol` writes.
-Compatible trusted sessions share their warm index and watcher. Each connection
-owns its pending requests and edits and reuses up to four private lookup
-connections. A timed-out accepted lookup releases that connection while other
-sessions continue. Managed startup remains inspectable until the child loads
-its settings and attaches to an initialized index owner. Use `daemon sessions`
-to inspect worker and index-owner PIDs, and `daemon status` to check effective
-capacity under the launcher's descriptor limit. Keep the daemon socket outside
-an untrusted sandbox's mounted filesystem.
-
-To keep a foreground watcher attached to the current shell for CLI-only
-sessions that never start `serve --mcp`, run:
-
-```bash
-TSINDEX_START_MODE=watch bash "$skill_root/scripts/start-tsindex.sh"
-```
-
-The explicit watcher is not daemonized and exits when the shell process stops.
-Treat it as an optional freshness optimization, not a requirement for the MCP
-server to recover from stale indexes.
-
-MCP stdio servers are owned by Codex config and cannot be attached to a running
-session by a shell script. Set the Codex MCP command to:
-
-```bash
-tsindex --root <target> serve --mcp
-```
+The script runs an incremental `update` and exits. When run from
+`TSINDEX_DEV_ROOT` (default `~/dev`), it also adds immediate Git repositories
+to that catalog without replacing existing settings. Elsewhere it uses the
+enclosing Git checkout or the current directory. Set
+`TSINDEX_START_MODE=watch` only for an intentional foreground watcher in a
+CLI-only workflow. It is not needed alongside MCP.
 
 ## RTK
 
 RTK (`https://github.com/rtk-ai/rtk`) is complementary to tsindex. Keep RTK's
-shell-output reduction hooks enabled if the session has them; tsindex should
-still be configured as the MCP code-navigation server with the command above.
-RTK trims command output, while tsindex avoids broad file reads through
-structured MCP tools.
-
-If `mcp__tsindex__*` tools are missing or clearly pointed at the wrong root,
-update `${CODEX_HOME:-$HOME/.codex}/config.toml` after user approval and tell
-the user they may need to restart Codex for the MCP server change to apply.
-
-Recommended Codex MCP server root:
-
-- Use `~/dev` when the user commonly works across several repos under `~/dev`.
-- Use the current repo root for isolated one-repo sessions.
+shell-output reduction hooks enabled if the session has them. RTK trims shell
+output; tsindex provides structured code navigation.
 
 ## Verify
 
-After startup, verify the index through the MCP tools when they are available.
-
-For a single-repo target:
-
-Always scope to the active repo by passing `repo="<repo-name>"` (the basename
-of the workspace root). The index typically spans many repos, so an unscoped
-call fans out across all of them and returns a huge, mostly-irrelevant blob that
-wastes tokens. Only omit `repo` when deliberately searching across repos.
+Check a known file in the active checkout. Pass `repo="<repo-name>"` to scope
+each call. For a linked worktree, use its directory name or absolute checkout
+root if names collide. It is discovered on demand; no registration or restart
+is needed. Omitting `repo` uses the server's primary catalog.
 
 ```text
 mcp__tsindex__list_file_outline(file="README.md", repo="<repo-name>")
 ```
 
-If `README.md` is absent, use another known source file. If the MCP check fails
-but the CLI script succeeded, continue with `rg` and targeted reads for the
-immediate task and report that the MCP server likely needs a Codex restart or
-config-root correction.
+If `README.md` is absent, use a known source file. If the MCP check fails,
+continue with `rg` and targeted reads while diagnosing the connection or root.
 
 ## Session Rules
 
-Print or summarize these rules in the conversation after startup:
+Print or summarize these rules after verifying the connection:
 
 ```text
 ## tsindex session rules active
@@ -157,16 +116,14 @@ to TS/JS/Python/Go/Java/Bash. Empty results in a repo that clearly contains
 that language usually mean the index is stale or was built with a language
 filter.
 
-Fix stale coverage by running the startup script again, restarting
-`serve --mcp`, or run:
+On a cold server, retry after the first refresh. If results stay stale, check the
+root, language filters, and whether the server launched with `--no-refresh`.
+For an explicit CLI refresh, run `tsindex --root <target> update`. If a full
+rebuild is needed, run:
 
 ```bash
 tsindex --root <target> build
 ```
-
-The startup script leaves no watcher running unless `TSINDEX_START_MODE=watch`
-is used explicitly; `serve --mcp` keeps its own in-process watcher, so a
-separate `watch` only matters for CLI-only sessions.
 
 ## Guardrails
 

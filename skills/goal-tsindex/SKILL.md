@@ -1,24 +1,23 @@
 ---
 name: goal-tsindex
-description: Start, refresh, and use the local tsindex code-navigation index from Codex through the /goal-tsindex alias. Use when the user invokes /goal-tsindex or $goal-tsindex, asks to enable tsindex, start the tsindex MCP/code navigation server, explicitly watch the current repository, index all repositories under ~/dev, troubleshoot stale or missing tsindex results, or wants Codex and spawned agents to use mcp__tsindex__ tools for structural code reading instead of broad file reads.
+description: Use the tsindex MCP workflow in Codex through the /goal-tsindex or $goal-tsindex alias.
 ---
 
 # /goal-tsindex
 
 This skill is the `/goal-tsindex` invocation path for the same tsindex workflow
-as the `tsindex` skill. It prepares tsindex for the current working area and
-puts tsindex-first code-reading rules into the session.
+as the `tsindex` skill. Verify and use the client's existing MCP connection
+first; tsindex 2.0 handles refresh, watching, and cleanup without a startup
+script or lifecycle hook.
 
-The workflow is identical to the `tsindex` skill — same startup, RTK guidance,
-verification, session rules, stale-result handling, and guardrails — with two
-differences specific to this alias:
+Follow the `tsindex` skill for client setup, verification, stale results, and
+guardrails, with two differences specific to this alias:
 
-1. **Startup script path.** The bundled script lives under this skill's
-   directory, not `tsindex`'s:
+1. **Optional startup script.** For explicit catalog setup or CLI warm-up, use
+   this skill's bundled script, with the working directory set to the target:
 
    ```bash
-   skill_root="${CODEX_HOME:-$HOME/.codex}/skills/goal-tsindex"
-   bash "$skill_root/scripts/start-tsindex.sh"
+   bash /path/to/goal-tsindex/scripts/start-tsindex.sh
    ```
 
 2. **Session-rule heading.** When you print the session rules, use the
@@ -52,13 +51,6 @@ differences specific to this alias:
    Avoid full-file reads when an outline or symbol lookup gives enough context.
    ```
 
-Everything else — how the startup script resolves its target (single repo vs
-`~/dev` multi-repo catalog via `TSINDEX_DEV_ROOT`), the on-demand `update`
-warm-up, `TSINDEX_START_MODE=watch`, the Codex MCP server command, RTK guidance,
-verify step (always scope calls with `repo="<repo-name>"`), stale/missing-result
-handling, and the guardrails — follows the `tsindex` skill exactly. When
-spawning agents that read code, include this skill's
-`references/agent-prompt-block.md` in the prompt (it is the same code-reading
-rules under the `/goal-tsindex` heading); in a multi-repo catalog, also tell the
-agent the active repo name and require it to pass `repo="<repo-name>"` to tsindex
-tools.
+Scope calls with `repo="<repo-name>"`. When spawning agents that read code,
+include this skill's `references/agent-prompt-block.md` and tell each agent
+which checkout to pass as `repo`.

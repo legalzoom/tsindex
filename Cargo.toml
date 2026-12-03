@@ -1,6 +1,6 @@
 [package]
 name = "tsindex"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Local tree-sitter code navigation for CLI and MCP clients"
@@ -51,6 +51,9 @@ tree-sitter-yaml = "0.7"
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
+
+[build-dependencies]
+cc = "1.2"
 
 [dev-dependencies]
 tempfile = "3"

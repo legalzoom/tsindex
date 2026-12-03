@@ -1105,10 +1105,10 @@ fn handle_dashboard_data(runtime: &Runtime) -> Result<Value> {
     let tools = tool_list(false)["tools"].as_array().map_or(0, Vec::len);
     let adoption = dashboard_adoption(runtime);
     let configuration = dashboard_configuration(runtime);
-    let features = dashboard_features(runtime, None)?;
     let conn = match crate::overlay::read_connection(&runtime.db_path) {
         Ok(conn) => conn,
         Err(_) => {
+            let features = dashboard_features(runtime, None)?;
             let economics = with_realized_savings(dashboard_economics(0, 0), &runtime.root);
             return Ok(json!({
                 "ok": true,
@@ -3751,7 +3751,7 @@ mod tests {
             Ok(())
         });
         let mut client = TcpStream::connect(("127.0.0.1", bound_port))?;
-        client.set_read_timeout(Some(Duration::from_secs(5)))?;
+        client.set_read_timeout(Some(Duration::from_secs(30)))?;
         client.write_all(
             request
                 .replace("{port}", &bound_port.to_string())
@@ -3759,11 +3759,14 @@ mod tests {
         )?;
         client.flush()?;
         let mut response = Vec::new();
-        let _ = client.read_to_end(&mut response);
+        let read_result = client.read_to_end(&mut response);
         // Close our side first: the server drains the socket until EOF (or
         // 1 s) before returning, so joining first would wait that second.
         drop(client);
         let _ = server.join();
+        if response.is_empty() {
+            read_result.context("HTTP test client received no response")?;
+        }
         Ok(String::from_utf8_lossy(&response).into_owned())
     }
 

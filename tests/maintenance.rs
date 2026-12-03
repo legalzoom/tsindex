@@ -1656,6 +1656,11 @@ fn global_git_excludes_scope_freshness_by_matching_directory_for_symlink_aliases
     // reuse the parent-directory marker and must index `secret_fn`.
     assert_eq!(run_mcp(&root, &alias_inside, "secret_fn")?["total"], 1);
 
+    // 3b. Two direct clients using the exact same `--db` spelling from
+    // different matching directories must likewise keep freshness separate.
+    assert_eq!(run_mcp(dir.path(), &real_db, "secret_fn")?["total"], 0);
+    assert_eq!(run_mcp(&root, &real_db, "secret_fn")?["total"], 1);
+
     // 4. Refresh again from parent dir (0 hits), then launch an absolute-path
     // client from a deleted working directory: it must succeed (not error on
     // missing CWD) and must not reuse the parent-directory marker because

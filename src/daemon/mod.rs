@@ -3,6 +3,8 @@
 
 #[cfg(unix)]
 pub(crate) mod activation;
+#[cfg(target_os = "macos")]
+pub(crate) mod dock;
 #[cfg(unix)]
 mod fds;
 #[cfg(unix)]

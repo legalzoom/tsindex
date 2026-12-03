@@ -1102,6 +1102,7 @@ name = "tsindex"
 version = "2.0.0"
 dependencies = [
  "anyhow",
+ "cc",
  "clap",
  "globset",
  "ignore",

@@ -567,6 +567,11 @@ tsindex daemon stop           # stop accepting sessions and tear down workers
 tsindex daemon uninstall      # stop and remove the login service
 ```
 
+On macOS, tsindex shows its logo in the Dock while the daemon runs in a
+graphical login session. It opens no window and disappears when the daemon
+stops. Direct MCP sessions and headless daemons do not show the icon. To keep it
+hidden, set `TSINDEX_NO_DOCK_ICON=1` in the daemon's environment before startup.
+
 `$TSINDEX_HOME/run/daemon.sock` overrides the platform runtime location.
 `--socket` and `$TSINDEX_SOCKET` select a custom endpoint. Use a dedicated,
 private directory for it. The installed service remembers the resolved endpoint.

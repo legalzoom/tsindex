@@ -206,8 +206,11 @@ tsindex --root /path/to/repo init
 
 `init` refuses to overwrite an existing `.tsindex/config.toml`; pass `--force`
 to regenerate it (this discards `[server]` tuning and extra `[[repos]]`).
-Config updates require write access to the existing file and its directory.
-To share one editable config across checkouts, use symlinks to a single file.
+Config updates require write access to the existing file and its directory, and
+on Unix the ability to keep its existing owner and group (own the file and
+belong to its group, or run as root); otherwise the update fails and leaves the
+existing config unchanged. To share one editable config across checkouts, use
+symlinks to a single file.
 Updating a hard-linked config fails before publication so its aliases stay
 together.
 

@@ -786,6 +786,10 @@ mod tests {
             .arg(&path)
             .status()?;
         if !status.success() {
+            anyhow::ensure!(
+                std::env::var("TSINDEX_REQUIRE_ACL").as_deref() != Ok("1"),
+                "required macOS ACL support is unavailable on /tmp"
+            );
             // Skip if the test volume does not support ACLs.
             return Ok(());
         }
@@ -798,8 +802,78 @@ mod tests {
         let listing = String::from_utf8_lossy(&output.stdout);
         assert!(
             listing.contains("group:staff allow read"),
-            "expected preserved macOS ACL in ls -le output, got:
-{listing}"
+            "expected preserved macOS ACL in ls -le output, got:\n{listing}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_write_preserves_linux_posix_acl() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let root = dir.path().to_path_buf();
+        let mut config = TsIndexConfig::default();
+        let path = config.write(&root)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+
+        let setfacl = Command::new("setfacl")
+            .args(["-m", "u:nobody:r"])
+            .arg(&path)
+            .output();
+        match setfacl {
+            Ok(output) if output.status.success() => {}
+            other => {
+                anyhow::ensure!(
+                    std::env::var("TSINDEX_REQUIRE_ACL").as_deref() != Ok("1"),
+                    "required Linux POSIX ACL support is unavailable: {other:?}"
+                );
+                // Skip if `setfacl` is missing or `/tmp` does not support POSIX ACLs.
+                return Ok(());
+            }
+        }
+
+        let before_mode = fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(before_mode, 0o640);
+        let before_output = Command::new("getfacl")
+            .arg("--absolute-names")
+            .arg(&path)
+            .output()?;
+        assert!(
+            before_output.status.success(),
+            "getfacl failed before rewrite: {}",
+            String::from_utf8_lossy(&before_output.stderr)
+        );
+        let before_acl = String::from_utf8_lossy(&before_output.stdout).into_owned();
+        assert!(
+            before_acl.contains("user:nobody:r--"),
+            "expected setfacl entry in getfacl output before rewrite, got:\n{before_acl}"
+        );
+
+        config.root.path = "acl-updated".into();
+        config.write(&root)?;
+
+        let after_mode = fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(
+            after_mode, before_mode,
+            "atomic config rewrite changed mode bits on ACL-protected file"
+        );
+        let after_output = Command::new("getfacl")
+            .arg("--absolute-names")
+            .arg(&path)
+            .output()?;
+        assert!(
+            after_output.status.success(),
+            "getfacl failed after rewrite: {}",
+            String::from_utf8_lossy(&after_output.stderr)
+        );
+        let after_acl = String::from_utf8_lossy(&after_output.stdout);
+        assert_eq!(
+            after_acl.as_ref(),
+            before_acl.as_str(),
+            "atomic config rewrite dropped or altered Linux POSIX ACL"
         );
         Ok(())
     }

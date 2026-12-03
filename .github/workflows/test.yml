@@ -31,7 +31,7 @@ jobs:
       - name: Prepare sandbox and user service validation
         run: |
           sudo apt-get update
-          sudo apt-get install --yes bubblewrap
+          sudo apt-get install --yes bubblewrap acl
           if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
@@ -43,6 +43,7 @@ jobs:
         env:
           TSINDEX_REQUIRE_SANDBOX: "1"
           TSINDEX_REQUIRE_SYSTEMD: "1"
+          TSINDEX_REQUIRE_ACL: "1"
         run: cargo test --locked
       - name: Exercise installed daemon through the CLI
         env:
@@ -114,8 +115,11 @@ jobs:
       - name: Clippy
         id: native_clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Test daemon and activation lifecycle
+      - name: Test config, daemon, and activation lifecycle
+        env:
+          TSINDEX_REQUIRE_ACL: "1"
         run: |
+          cargo test --locked --lib config::
           cargo test --locked --lib daemon::
           cargo test --locked --lib lifecycle::
           cargo test --locked --no-fail-fast --test cli --test daemon --test lifecycle --test service_activation

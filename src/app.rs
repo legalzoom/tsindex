@@ -445,10 +445,10 @@ pub enum DaemonAction {
         #[arg(long, hide = true)]
         socket_activated: bool,
     },
-    /// Internal Dock indicator for the macOS daemon.
+    /// Internal menu bar indicator for the macOS daemon.
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
-    DockIcon,
+    MenuBarIcon,
     /// Validate the reserved endpoint before a service manager binds it.
     #[command(hide = true)]
     CheckSocket,
@@ -823,8 +823,8 @@ fn manage_daemon(cli: &Cli, command: &DaemonCommand) -> Result<()> {
             orchestrator::run_orchestrator(paths, *socket_activated)
         }
         #[cfg(target_os = "macos")]
-        DaemonAction::DockIcon => {
-            crate::daemon::dock::show();
+        DaemonAction::MenuBarIcon => {
+            crate::daemon::menu_bar::show();
             Ok(())
         }
         DaemonAction::CheckSocket => {

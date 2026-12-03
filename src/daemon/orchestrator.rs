@@ -760,8 +760,8 @@ pub fn run_orchestrator(paths: DaemonPaths, require_activation: bool) -> Result<
     let _signal_guard = SignalGuard::install(wake_writer.try_clone()?)?;
     // Open the icon's lifetime pipe before counting available descriptors.
     #[cfg(target_os = "macos")]
-    let _dock_lifetime = super::dock::start().unwrap_or_else(|error| {
-        eprintln!("tsindex daemon could not start its Dock icon: {error:#}");
+    let _menu_bar_lifetime = super::menu_bar::start().unwrap_or_else(|error| {
+        eprintln!("tsindex daemon could not start its menu bar icon: {error:#}");
         None
     });
     // launchd cleans its job process group on death. Managed macOS workers

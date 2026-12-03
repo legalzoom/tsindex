@@ -12,18 +12,7 @@ bool tsindex_has_graphical_session(void) {
            (attributes & sessionHasGraphicAccess) != 0;
 }
 
-@interface TSIndexDockDelegate : NSObject <NSApplicationDelegate>
-@end
-
-@implementation TSIndexDockDelegate
-- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
-    (void)sender;
-    // This icon represents the daemon. Its lifetime is controlled by the daemon.
-    return NSTerminateCancel;
-}
-@end
-
-void tsindex_show_dock_icon(const unsigned char *png, size_t len) {
+void tsindex_show_menu_bar_icon(const unsigned char *png, size_t len) {
     struct stat lifetime_pipe;
     if (fstat(STDIN_FILENO, &lifetime_pipe) != 0 || !S_ISFIFO(lifetime_pipe.st_mode) ||
         !tsindex_has_graphical_session()) {
@@ -42,12 +31,25 @@ void tsindex_show_dock_icon(const unsigned char *png, size_t len) {
         }
         [NSProcessInfo processInfo].processName = @"tsindex";
         NSApplication *app = [NSApplication sharedApplication];
-        __attribute__((objc_precise_lifetime)) TSIndexDockDelegate *delegate =
-            [TSIndexDockDelegate new];
-        app.delegate = delegate;
-        if ([app setActivationPolicy:NSApplicationActivationPolicyRegular]) {
-            app.applicationIconImage = icon;
-            [app run];
+        if (![app setActivationPolicy:NSApplicationActivationPolicyAccessory]) {
+            return;
         }
+        // Trim the supplied artwork's transparent margins at menu bar size.
+        NSSize size = icon.size;
+        NSRect artwork = NSMakeRect(size.width * 0.14, size.height * 0.12,
+                                   size.width * 0.72, size.height * 0.72);
+        NSImage *image = [NSImage imageWithSize:NSMakeSize(18, 18)
+                                       flipped:NO
+                                drawingHandler:^BOOL(NSRect rect) {
+            [icon drawInRect:rect fromRect:artwork
+                   operation:NSCompositingOperationSourceOver fraction:1.0];
+            return YES;
+        }];
+        __attribute__((objc_precise_lifetime)) NSStatusItem *item =
+            [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+        item.button.image = image;
+        item.button.toolTip = @"tsindex daemon is running";
+        [item.button setAccessibilityLabel:@"tsindex daemon is running"];
+        [app run];
     }
 }

@@ -3,10 +3,10 @@
 
 #[cfg(unix)]
 pub(crate) mod activation;
-#[cfg(target_os = "macos")]
-pub(crate) mod dock;
 #[cfg(unix)]
 mod fds;
+#[cfg(target_os = "macos")]
+pub(crate) mod menu_bar;
 #[cfg(unix)]
 pub mod orchestrator;
 #[cfg(unix)]

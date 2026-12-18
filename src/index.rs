@@ -1310,7 +1310,14 @@ impl Runtime {
     /// spans need the extra table. Old catalogs and immutable bases can omit it.
     fn symbol_select(&self, conn: &Connection) -> Result<String> {
         let local = table_exists(conn, "dart_ranges")?;
-        let base = table_exists(conn, "overlay_meta")? && conn.query_row(
+        // The metadata table can exist before a checkout has a base pin.
+        // Only query a base that this read snapshot actually attached.
+        let attached: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name='overlay_base')",
+            [],
+            |row| row.get(0),
+        )?;
+        let base = attached && conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM overlay_base.sqlite_master WHERE type='table' AND name='dart_ranges')",
             [], |row| row.get::<_, bool>(0),
         )?;
@@ -1929,8 +1936,8 @@ impl Runtime {
             .filter(|names| !names.is_empty())
         {
             let wanted: HashSet<&str> = wanted.iter().map(String::as_str).collect();
-            // Match the navigable position as well as the name: overloads
-            // and same-name members can have different body locations.
+            // Captures can share a name and start position. Keep distinct
+            // kinds and endpoints when mapping each outline node to its body.
             let requested: OutlineBodies = records
                 .iter()
                 .filter(|r| wanted.contains(r.symbol.name.as_str()))
@@ -1938,8 +1945,8 @@ impl Runtime {
                     (
                         (
                             r.symbol.name.as_str(),
-                            r.navigation.start.0,
-                            r.navigation.start.1,
+                            r.symbol.kind.as_str(),
+                            &r.navigation,
                         ),
                         r.body_rows,
                     )
@@ -2469,15 +2476,15 @@ impl Runtime {
         // primitives behave consistently when paths collide.
         let mut files_stmt = conn.prepare(
             r#"
-            SELECT r.name
+            SELECT r.name, f.id, f.language = 'dart'
             FROM files f
             JOIN repos r ON r.id = f.repo_id
             WHERE f.path = ?1 AND (?2 IS NULL OR r.name = ?2)
             "#,
         )?;
-        let candidate_repos: Vec<String> = files_stmt
+        let candidate_repos: Vec<(String, i64, bool)> = files_stmt
             .query_map(params![args.file.clone(), args.repo.clone()], |row| {
-                row.get::<_, String>(0)
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
@@ -2490,17 +2497,20 @@ impl Runtime {
                 args.file
             ));
         }
-        let resolved_repo = candidate_repos[0].clone();
+        let (resolved_repo, file_id, is_dart) = candidate_repos[0].clone();
 
-        // All positions in a batch use this same snapshot and projection.
+        // Filter the visible file and candidate rows before joining extra
+        // ranges. Only Dart methods can have a selector before their body.
+        // Keeping these predicates on symbols lets SQLite apply them within
+        // both arms of the checkout view, even with the selector OR below.
         let select = self.symbol_select(&conn)?;
         let mut stmt = conn.prepare(&format!(
             r#"
             {select}
-            WHERE f.path = ?1
-              AND r.name = ?2
+            WHERE s.file_id = ?1 AND s.end_row >= ?3
+              AND (s.start_row <= ?3 OR (?2 AND s.kind = 'method'))
               AND (
-                (s.start_row <= ?3 AND s.end_row >= ?3 AND (?4 IS NULL OR (
+                (s.start_row <= ?3 AND (?4 IS NULL OR (
                       (s.start_row < ?3 OR s.start_col <= ?4)
                   AND (s.end_row   > ?3 OR s.end_col   >  ?4)
                 )))
@@ -2546,8 +2556,8 @@ impl Runtime {
                         .ok_or_else(|| anyhow!("enclosing_symbol rows are 1-based; received 0"))?;
                     let matches = self.enclosing_matches(
                         &mut stmt,
-                        &args.file,
-                        &resolved_repo,
+                        file_id,
+                        is_dart,
                         internal_row,
                         None,
                         depth,
@@ -2627,8 +2637,8 @@ impl Runtime {
         loop {
             let mut matches = self.enclosing_matches(
                 &mut stmt,
-                &args.file,
-                &resolved_repo,
+                file_id,
+                is_dart,
                 internal_row,
                 args.col,
                 depth_kept,
@@ -2642,8 +2652,8 @@ impl Runtime {
             {
                 matches = self.enclosing_matches(
                     &mut stmt,
-                    &args.file,
-                    &resolved_repo,
+                    file_id,
+                    is_dart,
                     internal_row,
                     None,
                     depth_kept,
@@ -2704,8 +2714,8 @@ impl Runtime {
     fn enclosing_matches(
         &self,
         stmt: &mut rusqlite::Statement<'_>,
-        file: &str,
-        repo: &str,
+        file_id: i64,
+        is_dart: bool,
         row: usize,
         col: Option<usize>,
         depth: usize,
@@ -2718,7 +2728,7 @@ impl Runtime {
 
         let symbols = stmt
             .query_map(
-                params![file, repo, row_param, col_param],
+                params![file_id, is_dart, row_param, col_param],
                 indexed_symbol_from_row,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -5437,7 +5447,7 @@ fn elide_body(body: String, max_lines: Option<usize>) -> String {
     parts.join("\n")
 }
 
-type OutlineBodies<'a> = HashMap<(&'a str, usize, usize), (usize, usize)>;
+type OutlineBodies<'a> = HashMap<(&'a str, &'a str, &'a SourceRange), (usize, usize)>;
 
 /// Walk an outline tree and inline the source body of every node whose name
 /// is in `wanted`. Recurses into children so nested symbols (methods, etc.)
@@ -5471,7 +5481,7 @@ fn attach_outline_bodies_from_lines(
     for symbol in symbols.iter_mut() {
         if let Some(range) = &symbol.range
             && let Some(&(start, end)) =
-                wanted.get(&(symbol.name.as_str(), range.start.0, range.start.1))
+                wanted.get(&(symbol.name.as_str(), symbol.kind.as_str(), range))
         {
             let body = slice_source_lines(lines, start, end, 0, path)?;
             symbol.body = Some(elide_body(body, max_body_lines));

@@ -761,6 +761,11 @@ class Explicit.new(final int code);
 
 enum Shade.named(final int number) {
   bright.named(1);
+  this : assert(number > 0);
+}
+
+extension type Label.checked(String text) {
+  this : assert(text != '');
 }
 
 class Traditional {
@@ -905,6 +910,22 @@ class Concrete implements Redirecting {
         checked_ctor.matches[0].body.as_deref().map(str::trim),
         Some("this : assert(id > 0);")
     );
+    for (name, qualified, expected) in [
+        ("named", "Shade.named", "this : assert(number > 0);"),
+        ("checked", "Label.checked", "this : assert(text != '');"),
+    ] {
+        let mut args = symbol_args(name);
+        args.include_body = true;
+        let result = runtime.get_symbol(args)?;
+        let ctor = result
+            .matches
+            .iter()
+            .find(|s| s.qualified.as_deref() == Some(qualified))
+            .unwrap();
+        assert_eq!(ctor.body.as_deref().map(str::trim), Some(expected));
+        let line = source.lines().nth(ctor.range.start.0).unwrap();
+        assert_eq!(&line[ctor.range.start.1..ctor.range.end.1], name);
+    }
 
     let print_row = source
         .lines()
@@ -1106,6 +1127,28 @@ fn dart_primary_constructor_navigates_to_header_and_edits_only_this() -> Result<
     assert_eq!(
         fs::read_to_string(dir.path().join("person.dart"))?,
         source.replace("print(id)", "print(id + 1)")
+    );
+    // Before refresh, relocation must still slice the live body. Once the
+    // body disappears, reused symbol ids must not inherit its selector.
+    let mut args = symbol_args("named");
+    args.include_body = true;
+    let updated = runtime.get_symbol(args.clone())?;
+    assert_eq!(
+        updated.matches[0].body.as_deref(),
+        Some("  this { print(id + 1); }")
+    );
+    let path = dir.path().join("person.dart");
+    let header = "class Person.named(final int id);";
+    fs::write(&path, format!("\n{header}\n"))?;
+    runtime.update_paths(&[path])?;
+    let updated = runtime.get_symbol(args)?;
+    assert_eq!(updated.matches[0].body.as_deref(), Some(header));
+    assert_eq!(updated.matches[0].range.start.0, 1);
+    let conn = rusqlite::Connection::open(&runtime.db_path)?;
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM dart_ranges", [], |row| row
+            .get::<_, usize>(0))?,
+        0
     );
     Ok(())
 }

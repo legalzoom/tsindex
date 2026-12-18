@@ -798,3 +798,245 @@ fn outline_pagination_and_budget_preserve_deep_children_of_kept_roots() -> Resul
 
     Ok(())
 }
+
+fn json_fixture(files: &[(&str, &str)], server: ServerConfig) -> Result<(TempDir, Runtime)> {
+    let dir = tempdir()?;
+    for (name, body) in files {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, body)?;
+    }
+    let runtime = runtime_with(dir.path(), &["json"], server)?;
+    runtime.build(false, None)?;
+    Ok((dir, runtime))
+}
+
+#[test]
+fn outline_budget_shrinks_large_pages_past_512_roots() -> Result<()> {
+    let entries = (0..800)
+        .map(|_| r#"  {"a":{"b":{"c":1}}}"#)
+        .collect::<Vec<_>>()
+        .join(",\n");
+    let source = format!("[\n{entries}\n]\n");
+
+    let server = ServerConfig {
+        max_result_limit: 800,
+        max_response_chars: 45_000,
+        ..Default::default()
+    };
+    let (dir, runtime) = json_fixture(&[("large.json", &source)], server)?;
+
+    let make_args = |limit: usize, offset: usize| {
+        let mut args = outline_args("large.json", Some(limit), Some(offset));
+        args.depth = 3;
+        args.include_signatures = false;
+        args
+    };
+
+    let page1 = runtime.list_file_outline(make_args(800, 0))?;
+    let page1_len = serde_json::to_string(&page1)?.len();
+    assert!(
+        page1_len <= 45_000,
+        "shrunk page exceeded budget: {page1_len}"
+    );
+    assert_eq!(page1.total, 800);
+    assert!(
+        page1.symbols.len() < 800 - 513,
+        "expected shrinking past the old 513-removal cutoff, got {} roots",
+        page1.symbols.len()
+    );
+    assert!(page1.symbols.len() > 1);
+    assert!(page1.truncated);
+    assert_eq!(page1.next_offset, Some(page1.symbols.len()));
+    assert!(page1.warning.is_some());
+    assert_eq!(page1.symbols[0].children[0].children[0].name, "c");
+
+    // Verify the prefix is maximal: one more root with the same budget cannot fit.
+    let unbudgeted = Runtime::new(
+        dir.path().to_path_buf(),
+        db_path(dir.path()),
+        TsIndexConfig {
+            server: ServerConfig {
+                max_result_limit: 800,
+                max_response_chars: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        vec!["json".to_string()],
+    );
+    let mut one_more = unbudgeted.list_file_outline(make_args(page1.symbols.len() + 1, 0))?;
+    one_more.warning = page1.warning.clone();
+    assert!(
+        serde_json::to_string(&one_more)?.len() > 45_000,
+        "binary search left room for another root"
+    );
+
+    // Walking all pages covers every root cleanly.
+    let mut seen = page1.symbols.len();
+    let mut next = page1.next_offset;
+    while let Some(offset) = next {
+        let page = runtime.list_file_outline(make_args(800, offset))?;
+        assert!(serde_json::to_string(&page)?.len() <= 45_000);
+        assert!(!page.symbols.is_empty());
+        seen += page.symbols.len();
+        next = page.next_offset;
+        assert_eq!(page.truncated, next.is_some());
+    }
+    assert_eq!(seen, 800);
+
+    // An actually oversized single root still returns the actionable single-root error.
+    let tiny = Runtime::new(
+        dir.path().to_path_buf(),
+        db_path(dir.path()),
+        TsIndexConfig {
+            server: ServerConfig {
+                max_result_limit: 800,
+                max_response_chars: 120,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        vec!["json".to_string()],
+    );
+    let err = tiny.list_file_outline(make_args(800, 0)).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("even with a single top-level symbol"),
+        "unexpected error: {err:#}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn outline_body_budget_bounds_repeated_copies_and_keeps_earlier_roots_pageable() -> Result<()> {
+    let rows = (0..80)
+        .map(|i| format!(r#"{{"id":{i}}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let single_line = format!(r#"{{"payload":{{"rows":[{rows}]}}}}"#);
+    let (dir, runtime) = json_fixture(
+        &[("single.json", &single_line)],
+        ServerConfig {
+            max_response_chars: 45_000,
+            ..Default::default()
+        },
+    )?;
+
+    let mut args = outline_args("single.json", None, None);
+    args.depth = 3;
+    args.include_bodies_for = Some(vec!["id".to_string()]);
+    args.max_body_lines = Some(1);
+
+    // Under the default 45 KB budget, 80 copies of the ~814-byte line exceed a single root.
+    let err = runtime.list_file_outline(args.clone()).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("even with a single top-level symbol"),
+        "unexpected error: {err:#}"
+    );
+
+    // Disabled budget (0) preserves full body attachment on all 80 grandchildren.
+    let unbudgeted = Runtime::new(
+        dir.path().to_path_buf(),
+        db_path(dir.path()),
+        TsIndexConfig {
+            server: ServerConfig {
+                max_response_chars: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        vec!["json".to_string()],
+    );
+    let full = unbudgeted.list_file_outline(args)?;
+    let ids = &full.symbols[0].children[0].children;
+    assert_eq!(ids.len(), 80);
+    assert!(ids.iter().all(|node| node.body.is_some()));
+
+    // Multi-root file: Root 0 fits cleanly while Root 1 overflows the body budget on its own.
+    let two_root_overflow = format!(
+        "[\n  {{\"first\":{{\"rows\":[{{\"id\":0}}]}}}},\n  {{\"second\":{{\"rows\":[{rows}]}}}}\n]\n"
+    );
+    let (_dir2, runtime2) = json_fixture(
+        &[("mixed.json", &two_root_overflow)],
+        ServerConfig {
+            max_response_chars: 45_000,
+            ..Default::default()
+        },
+    )?;
+    let mut mixed_args = outline_args("mixed.json", Some(10), Some(0));
+    mixed_args.depth = 3;
+    mixed_args.include_bodies_for = Some(vec!["id".to_string()]);
+    mixed_args.max_body_lines = Some(1);
+
+    let page1 = runtime2.list_file_outline(mixed_args.clone())?;
+    assert!(serde_json::to_string(&page1)?.len() <= 45_000);
+    assert_eq!(page1.total, 2);
+    assert!(page1.truncated);
+    assert_eq!(page1.next_offset, Some(1));
+    assert!(page1.warning.is_some());
+    assert_eq!(page1.symbols.len(), 1);
+    assert_eq!(page1.symbols[0].name, "first");
+    assert!(page1.symbols[0].children[0].children[0].body.is_some());
+
+    // Resuming at offset 1 isolates the oversized second root and reports the single-root error.
+    mixed_args.offset = Some(1);
+    let err = runtime2.list_file_outline(mixed_args).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("even with a single top-level symbol"),
+        "unexpected error: {err:#}"
+    );
+
+    // Multi-root file where each root fits individually but their combined bodies exceed budget.
+    let medium_rows = (0..35)
+        .map(|i| format!(r#"{{"id":{i}}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let two_pageable = format!(
+        "[\n  {{\"first\":{{\"rows\":[{medium_rows}]}}}},\n  {{\"second\":{{\"rows\":[{medium_rows}]}}}}\n]\n"
+    );
+    let (_dir3, runtime3) = json_fixture(
+        &[("pageable.json", &two_pageable)],
+        ServerConfig {
+            max_response_chars: 25_000,
+            ..Default::default()
+        },
+    )?;
+    let mut pageable_args = outline_args("pageable.json", Some(10), Some(0));
+    pageable_args.depth = 3;
+    pageable_args.include_bodies_for = Some(vec!["id".to_string()]);
+    pageable_args.max_body_lines = Some(1);
+
+    let p1 = runtime3.list_file_outline(pageable_args.clone())?;
+    assert!(serde_json::to_string(&p1)?.len() <= 25_000);
+    assert_eq!(p1.symbols.len(), 1);
+    assert_eq!(p1.symbols[0].name, "first");
+    assert!(p1.truncated);
+    assert_eq!(p1.next_offset, Some(1));
+    assert!(
+        p1.symbols[0].children[0]
+            .children
+            .iter()
+            .all(|node| node.body.is_some())
+    );
+
+    pageable_args.offset = p1.next_offset;
+    let p2 = runtime3.list_file_outline(pageable_args)?;
+    assert!(serde_json::to_string(&p2)?.len() <= 25_000);
+    assert_eq!(p2.symbols.len(), 1);
+    assert_eq!(p2.symbols[0].name, "second");
+    assert!(!p2.truncated);
+    assert_eq!(p2.next_offset, None);
+    assert!(p2.warning.is_none());
+    assert!(
+        p2.symbols[0].children[0]
+            .children
+            .iter()
+            .all(|node| node.body.is_some())
+    );
+
+    Ok(())
+}

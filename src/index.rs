@@ -1861,13 +1861,18 @@ impl Runtime {
         let limit = resolve_limit(&self.config.server, args.limit);
         let offset = args.offset.unwrap_or(0).min(total);
         let end = (offset + limit).min(total);
-        let truncated = end < total;
         let kept: Vec<OutlineSymbol> = symbols.drain(offset..end).collect();
         symbols = kept;
 
+        let budget = self.config.server.max_response_chars;
+        let body_budget = (budget > 0).then_some(budget);
+
         // Inline bodies for requested names so one call orients AND fetches
         // selected bodies. Bodies attach to whatever names appear in the tree
-        // at the requested `depth`.
+        // at the requested `depth`. When a byte budget is active, stop as soon
+        // as cumulative elided body bytes prove the current root cannot fit so
+        // repeated copies of a long line are never accumulated before the JSON
+        // budget check.
         let mut partial = file_partial;
         if let Some(wanted) = args
             .include_bodies_for
@@ -1887,20 +1892,33 @@ impl Runtime {
             // Any read failure (stale SHA, missing or unreadable file) degrades
             // to `partial` with a per-symbol reason rather than failing the
             // whole call — the outline is still valid and useful on its own.
-            if let Err(e) = attach_outline_bodies_verified(
+            match attach_outline_bodies_verified(
                 &mut symbols,
                 &wanted,
                 &path,
                 &file_sha,
                 resolve_body_limit(&self.config.server, args.max_body_lines),
+                body_budget,
             ) {
-                partial = true;
-                let reason = format!("body unavailable: {e:#}");
-                eprintln!(
-                    "warning: outline body inline skipped for {}: {e:#}",
-                    args.file
-                );
-                mark_outline_bodies_unavailable(&mut symbols, &wanted, &reason);
+                Ok(OutlineBodyAttachOutcome::Complete) => {}
+                Ok(OutlineBodyAttachOutcome::BudgetExceeded { kept_roots: 0 }) => {
+                    return Err(outline_single_root_budget_error(&args.file, budget));
+                }
+                Ok(OutlineBodyAttachOutcome::BudgetExceeded { kept_roots }) => {
+                    // Roots `0..kept_roots` are complete; root `kept_roots`
+                    // pushed attached body bytes past `budget`, so drop it and
+                    // everything after it while preserving pagination.
+                    symbols.truncate(kept_roots);
+                }
+                Err(e) => {
+                    partial = true;
+                    let reason = format!("body unavailable: {e:#}");
+                    eprintln!(
+                        "warning: outline body inline skipped for {}: {e:#}",
+                        args.file
+                    );
+                    mark_outline_bodies_unavailable(&mut symbols, &wanted, &reason);
+                }
             }
         }
 
@@ -1911,8 +1929,6 @@ impl Runtime {
         // large to fit, return a small actionable error (narrow with `depth`,
         // `include_signatures: false`, or `include_bodies_for`) rather than
         // emitting a payload the client will reject.
-        let budget = self.config.server.max_response_chars;
-        let next_offset = if end < total { Some(end) } else { None };
         let mut response = FileOutlineResponse {
             diagnostics: Vec::new(),
             repo,
@@ -1920,14 +1936,21 @@ impl Runtime {
             language,
             symbols,
             total,
-            truncated,
-            next_offset,
+            truncated: false,
+            next_offset: None,
             partial,
             warning: None,
         };
-        // The warning is part of the measured payload, so (re)compute it
-        // before every serialization inside the loop — not after it.
-        let set_warning = |response: &mut FileOutlineResponse| {
+        // `truncated`, `next_offset`, and `warning` are part of the measured
+        // payload, so keep them in sync before every size check.
+        let sync_pagination = |response: &mut FileOutlineResponse| {
+            let returned_end = offset + response.symbols.len();
+            response.truncated = returned_end < total;
+            response.next_offset = if response.truncated {
+                Some(returned_end)
+            } else {
+                None
+            };
             response.warning = crate::model::truncation_warning(
                 response.symbols.len(),
                 Some(response.total),
@@ -1935,41 +1958,53 @@ impl Runtime {
                 None,
             );
         };
-        set_warning(&mut response);
-        if budget > 0 {
-            let mut guard = 0;
-            while let Ok(serialized) = serde_json::to_string(&response) {
-                if serialized.len() <= budget || response.symbols.len() <= 1 {
-                    break;
+        sync_pagination(&mut response);
+
+        if budget > 0 && serialized_json_len(&response).is_ok_and(|len| len > budget) {
+            if response.symbols.len() <= 1 {
+                return Err(outline_single_root_budget_error(&response.file, budget));
+            }
+
+            // Binary-search `1..=symbols.len() - 1` for the longest prefix of
+            // whole roots that fits within `budget`. Every candidate in this
+            // range is strictly shorter than the initial window, so `truncated`,
+            // `next_offset`, and `warning` are always present and serialized
+            // size grows strictly monotonically with prefix length.
+            let mut stashed: Vec<OutlineSymbol> = Vec::new();
+            let set_len = |response: &mut FileOutlineResponse,
+                           stashed: &mut Vec<OutlineSymbol>,
+                           target: usize| {
+                while response.symbols.len() > target {
+                    if let Some(sym) = response.symbols.pop() {
+                        stashed.push(sym);
+                    }
                 }
-                // Drop a whole top-level root from the back; its children go
-                // with it, so we never strip children from a kept root.
-                response.symbols.pop();
-                let returned_end = offset + response.symbols.len();
-                response.truncated = returned_end < total;
-                response.next_offset = if response.truncated {
-                    Some(returned_end)
+                while response.symbols.len() < target {
+                    if let Some(sym) = stashed.pop() {
+                        response.symbols.push(sym);
+                    }
+                }
+                sync_pagination(response);
+            };
+
+            let mut lo = 1usize;
+            let mut hi = response.symbols.len() - 1;
+            let mut best = None;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                set_len(&mut response, &mut stashed, mid);
+                if serialized_json_len(&response).is_ok_and(|len| len <= budget) {
+                    best = Some(mid);
+                    lo = mid + 1;
                 } else {
-                    None
-                };
-                set_warning(&mut response);
-                guard += 1;
-                if guard > 512 {
-                    break;
+                    hi = mid - 1;
                 }
             }
-            if let Ok(serialized) = serde_json::to_string(&response)
-                && serialized.len() > budget
-            {
-                return Err(anyhow!(
-                    "list_file_outline response for {} exceeds the configured \
-                     max_response_chars ({} bytes) even with a single top-level \
-                     symbol; narrow the request (lower depth, \
-                     include_signatures=false, or drop include_bodies_for) and retry",
-                    response.file,
-                    budget
-                ));
-            }
+
+            let Some(keep) = best else {
+                return Err(outline_single_root_budget_error(&response.file, budget));
+            };
+            set_len(&mut response, &mut stashed, keep);
         }
 
         Ok(response)
@@ -5192,6 +5227,42 @@ fn elide_body(body: String, max_lines: Option<usize>) -> String {
     parts.join("\n")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutlineBodyAttachOutcome {
+    Complete,
+    BudgetExceeded { kept_roots: usize },
+}
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_len<T: serde::Serialize>(value: &T) -> serde_json::Result<usize> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+fn outline_single_root_budget_error(file: &str, budget: usize) -> anyhow::Error {
+    anyhow!(
+        "list_file_outline response for {} exceeds the configured \
+         max_response_chars ({} bytes) even with a single top-level \
+         symbol; narrow the request (lower depth, \
+         include_signatures=false, or drop include_bodies_for) and retry",
+        file,
+        budget
+    )
+}
+
 /// Walk an outline tree and inline the source body of every node whose name
 /// is in `wanted`. Recurses into children so nested symbols (methods, etc.)
 /// at the requested depth are covered too. The file is read once and sliced
@@ -5207,11 +5278,12 @@ fn attach_outline_bodies_verified(
     path: &Path,
     expected_sha: &str,
     max_body_lines: Option<usize>,
-) -> Result<()> {
+    body_budget: Option<usize>,
+) -> Result<OutlineBodyAttachOutcome> {
     let bytes = read_verified(path, expected_sha)?;
     let source = std::str::from_utf8(&bytes).unwrap_or_default();
     let lines: Vec<String> = source.lines().map(str::to_string).collect();
-    attach_outline_bodies_from_lines(symbols, wanted, &lines, path, max_body_lines)
+    attach_outline_bodies_from_lines(symbols, wanted, &lines, path, max_body_lines, body_budget)
 }
 
 fn attach_outline_bodies_from_lines(
@@ -5220,25 +5292,62 @@ fn attach_outline_bodies_from_lines(
     lines: &[String],
     path: &Path,
     max_body_lines: Option<usize>,
-) -> Result<()> {
-    for symbol in symbols.iter_mut() {
-        if wanted.contains(symbol.name.as_str())
-            && let Some(range) = &symbol.range
-        {
-            let body = slice_source_lines(lines, range.start.0, range.end.0, 0, path)?;
-            symbol.body = Some(elide_body(body, max_body_lines));
-        }
-        if !symbol.children.is_empty() {
-            attach_outline_bodies_from_lines(
-                &mut symbol.children,
-                wanted,
-                lines,
-                path,
-                max_body_lines,
-            )?;
+    body_budget: Option<usize>,
+) -> Result<OutlineBodyAttachOutcome> {
+    let mut attached_bytes = 0usize;
+    for (idx, root) in symbols.iter_mut().enumerate() {
+        if !attach_outline_symbol_bodies_from_lines(
+            root,
+            wanted,
+            lines,
+            path,
+            max_body_lines,
+            body_budget,
+            &mut attached_bytes,
+        )? {
+            return Ok(OutlineBodyAttachOutcome::BudgetExceeded { kept_roots: idx });
         }
     }
-    Ok(())
+    Ok(OutlineBodyAttachOutcome::Complete)
+}
+
+fn attach_outline_symbol_bodies_from_lines(
+    symbol: &mut OutlineSymbol,
+    wanted: &HashSet<&str>,
+    lines: &[String],
+    path: &Path,
+    max_body_lines: Option<usize>,
+    body_budget: Option<usize>,
+    attached_bytes: &mut usize,
+) -> Result<bool> {
+    if wanted.contains(symbol.name.as_str())
+        && let Some(range) = &symbol.range
+    {
+        let body = slice_source_lines(lines, range.start.0, range.end.0, 0, path)?;
+        let elided = elide_body(body, max_body_lines);
+        let next_bytes = attached_bytes.saturating_add(elided.len());
+        if let Some(max_bytes) = body_budget
+            && next_bytes >= max_bytes
+        {
+            return Ok(false);
+        }
+        *attached_bytes = next_bytes;
+        symbol.body = Some(elided);
+    }
+    for child in &mut symbol.children {
+        if !attach_outline_symbol_bodies_from_lines(
+            child,
+            wanted,
+            lines,
+            path,
+            max_body_lines,
+            body_budget,
+            attached_bytes,
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Record on every requested symbol that its body could not be inlined, so
@@ -9112,5 +9221,120 @@ class K2:\n    def dup(self):\n        return 9\n"
         assert_eq!(helper_no_meta.name, "helper");
         assert!(helper_no_meta.signature.is_none());
         assert!(helper_no_meta.docstring.is_none());
+    }
+
+    #[test]
+    fn attach_outline_bodies_stops_when_body_budget_exceeded() {
+        let make_leaf = |name: &str, row: usize| OutlineSymbol {
+            kind: "key".to_string(),
+            name: name.to_string(),
+            signature: None,
+            docstring: None,
+            range: Some(SourceRange {
+                start: RangePoint(row, 0),
+                end: RangePoint(row, 1),
+            }),
+            body: None,
+            body_unavailable: None,
+            children: Vec::new(),
+        };
+        let make_root = |name: &str, leaf_count: usize, row: usize| OutlineSymbol {
+            kind: "key".to_string(),
+            name: name.to_string(),
+            signature: None,
+            docstring: None,
+            range: Some(SourceRange {
+                start: RangePoint(row, 0),
+                end: RangePoint(row, 1),
+            }),
+            body: None,
+            body_unavailable: None,
+            children: vec![OutlineSymbol {
+                kind: "key".to_string(),
+                name: "rows".to_string(),
+                signature: None,
+                docstring: None,
+                range: Some(SourceRange {
+                    start: RangePoint(row, 0),
+                    end: RangePoint(row, 1),
+                }),
+                body: None,
+                body_unavailable: None,
+                children: (0..leaf_count).map(|_| make_leaf("id", row)).collect(),
+            }],
+        };
+
+        let lines = vec!["x".repeat(1_000)];
+        let wanted: HashSet<&str> = ["id"].into_iter().collect();
+        let path = Path::new("payload.json");
+
+        // Single oversized root stops before attaching the 10th 1 KB copy under a 10 KB budget.
+        let mut single = vec![make_root("payload", 200, 0)];
+        let outcome = attach_outline_bodies_from_lines(
+            &mut single,
+            &wanted,
+            &lines,
+            path,
+            Some(1),
+            Some(10_000),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            OutlineBodyAttachOutcome::BudgetExceeded { kept_roots: 0 }
+        );
+        let attached_count = single[0].children[0]
+            .children
+            .iter()
+            .filter(|node| node.body.is_some())
+            .count();
+        assert_eq!(attached_count, 9);
+
+        // Two roots: Root 0 completes (3 KB), Root 1 trips the 10 KB cap early and reports kept_roots = 1.
+        let mut two = vec![make_root("first", 3, 0), make_root("second", 200, 0)];
+        let outcome = attach_outline_bodies_from_lines(
+            &mut two,
+            &wanted,
+            &lines,
+            path,
+            Some(1),
+            Some(10_000),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            OutlineBodyAttachOutcome::BudgetExceeded { kept_roots: 1 }
+        );
+        assert_eq!(
+            two[0].children[0]
+                .children
+                .iter()
+                .filter(|node| node.body.is_some())
+                .count(),
+            3
+        );
+        assert_eq!(
+            two[1].children[0]
+                .children
+                .iter()
+                .filter(|node| node.body.is_some())
+                .count(),
+            6
+        );
+
+        // Disabled budget (None) attaches every matching grandchild.
+        let mut unlimited = vec![make_root("payload", 50, 0)];
+        let outcome =
+            attach_outline_bodies_from_lines(&mut unlimited, &wanted, &lines, path, Some(1), None)
+                .unwrap();
+        assert_eq!(outcome, OutlineBodyAttachOutcome::Complete);
+        assert_eq!(
+            unlimited[0].children[0]
+                .children
+                .iter()
+                .filter(|node| node.body.is_some())
+                .count(),
+            50
+        );
     }
 }

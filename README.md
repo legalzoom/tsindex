@@ -10,7 +10,7 @@
 - Lets you query symbols, file outlines, references, and raw tree-sitter patterns.
 - Supports multiple repos in one catalog with per-query `--repo` filters.
 - Supports Python, JavaScript/TypeScript/TSX, HTML, CSS/SCSS, Rust, Go, Java,
-  Kotlin, Swift, C/C++/C#, PHP, Ruby, Bash, SQL, Makefiles, JSON, YAML, and Markdown.
+  Kotlin, Dart, Swift, C/C++/C#, PHP, Ruby, Bash, SQL, Makefiles, JSON, YAML, and Markdown.
 - Can serve the same primitives over MCP or HTTP.
 
 SQL files (`.sql`, case-insensitive) use the

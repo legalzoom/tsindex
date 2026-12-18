@@ -134,6 +134,7 @@ pub fn detect_language_from_file(root: &Path, path: &Path) -> Result<Option<&'st
                 | ".next"
                 | ".turbo"
                 | ".parcel-cache"
+                | ".dart_tool"
         ) {
             return Ok(None);
         }
@@ -220,6 +221,8 @@ pub(crate) fn language_for_shebang_line(line: &[u8]) -> Option<&'static str> {
         Some("ruby")
     } else if contains(b"node") {
         Some("javascript")
+    } else if contains(b"/dart") || contains(b" dart") {
+        Some("dart")
     } else if contains(b"bash")
         || contains(b"zsh")
         || contains(b"dash")
@@ -510,6 +513,70 @@ pub fn all_languages() -> Vec<LanguageSpec> {
             "#,
             ref_query: r#"
                 (identifier) @ref
+            "#,
+            decorator_wrappers: &[],
+        },
+        LanguageSpec {
+            id: "dart",
+            manifests: &["pubspec.yaml"],
+            extensions: &["dart"],
+            comment_prefixes: &["//", "/*", "*"],
+            language: || tree_sitter_dart::LANGUAGE.into(),
+            symbol_query: r#"
+                (library_import) @import
+                (library_export) @import
+                (part_directive) @import
+                (part_of_directive) @import
+                (library_name (dotted_identifier_list) @namespace.name) @namespace.def
+                (class_declaration name: (identifier) @class.name) @class.def
+                (class_declaration (mixin_application_class (identifier) @class.name)) @class.def
+                (mixin_declaration name: (identifier) @mixin.name) @mixin.def
+                (enum_declaration name: (identifier) @enum.name) @enum.def
+                (enum_entry name: (identifier) @constant.name) @constant.def
+                (extension_declaration name: (identifier) @extension.name) @extension.def
+                (extension_type_declaration name: (extension_type_name (identifier) @type.name)) @type.def
+                (extension_type_declaration name: (identifier) @type.name) @type.def
+                (extension_type_representation name: (identifier) @variable.name) @variable.def
+                (type_alias (type_identifier) @type.name) @type.def
+                (function_declaration signature: (function_signature name: (identifier) @function.name)) @function.def
+                (getter_declaration signature: (getter_signature name: (identifier) @function.name)) @function.def
+                (setter_declaration signature: (setter_signature name: (identifier) @function.name)) @function.def
+                (external_function_declaration signature: (function_signature name: (identifier) @function.name)) @function.def
+                (external_getter_declaration signature: (getter_signature name: (identifier) @function.name)) @function.def
+                (external_setter_declaration signature: (setter_signature name: (identifier) @function.name)) @function.def
+                (local_function_declaration (function_signature name: (identifier) @function.name)) @function.def
+                (top_level_variable_declaration (static_final_declaration_list (static_final_declaration name: (identifier) @variable.name))) @variable.def
+                (top_level_variable_declaration (initialized_identifier_list (initialized_identifier name: (identifier) @variable.name))) @variable.def
+                (external_variable_declaration (identifier_list (identifier) @variable.name)) @variable.def
+                (method_declaration signature: (method_signature (function_signature name: (identifier) @method.name))) @method.def
+                (method_declaration signature: (method_signature (getter_signature name: (identifier) @method.name))) @method.def
+                (method_declaration signature: (method_signature (setter_signature name: (identifier) @method.name))) @method.def
+                (method_declaration signature: (method_signature (operator_signature operator: _ @method.name))) @method.def
+                (method_declaration signature: (method_signature (constructor_signature name: (identifier) @method.name . parameters: (formal_parameter_list)))) @method.def
+                (method_declaration signature: (method_signature (constructor_signature name: (identifier) @method.name . "." . "new"))) @method.def
+                (method_declaration signature: (method_signature (factory_constructor_signature name: (identifier) @method.name . parameters: (formal_parameter_list)))) @method.def
+                (method_declaration signature: (method_signature (factory_constructor_signature name: (identifier) @method.name . "." . "new"))) @method.def
+                (member_declaration (declaration (function_signature name: (identifier) @method.name))) @method.def
+                (member_declaration (declaration (getter_signature name: (identifier) @method.name))) @method.def
+                (member_declaration (declaration (setter_signature name: (identifier) @method.name))) @method.def
+                (member_declaration (declaration (operator_signature operator: _ @method.name))) @method.def
+                (member_declaration (declaration (constructor_signature name: (identifier) @method.name . parameters: (formal_parameter_list)))) @method.def
+                (member_declaration (declaration (constructor_signature name: (identifier) @method.name . "." . "new"))) @method.def
+                (member_declaration (declaration (constant_constructor_signature name: (identifier) @method.name . parameters: (formal_parameter_list)))) @method.def
+                (member_declaration (declaration (constant_constructor_signature name: (identifier) @method.name . "." . "new"))) @method.def
+                (member_declaration (declaration (factory_constructor_signature name: (identifier) @method.name . parameters: (formal_parameter_list)))) @method.def
+                (member_declaration (declaration (factory_constructor_signature name: (identifier) @method.name . "." . "new"))) @method.def
+                (member_declaration (declaration (redirecting_factory_constructor_signature name: (identifier) @method.name . parameters: (formal_parameter_list)))) @method.def
+                (member_declaration (declaration (redirecting_factory_constructor_signature name: (identifier) @method.name . "." . "new"))) @method.def
+                (primary_constructor name: (identifier) @method.name) @method.def
+                (member_declaration (declaration (static_final_declaration_list (static_final_declaration name: (identifier) @variable.name)))) @variable.def
+                (member_declaration (declaration (initialized_identifier_list (initialized_identifier name: (identifier) @variable.name)))) @variable.def
+                (member_declaration (declaration (identifier_list (identifier) @variable.name))) @variable.def
+            "#,
+            ref_query: r#"
+                (identifier) @ref
+                (type_identifier) @ref
+                (identifier_dollar_escaped) @ref
             "#,
             decorator_wrappers: &[],
         },
@@ -825,6 +892,218 @@ mod tests {
         let q1 = spec.ref_query().unwrap();
         let q2 = spec.ref_query().unwrap();
         assert!(Arc::ptr_eq(&q1, &q2));
+    }
+}
+
+#[cfg(test)]
+mod dart_smoke {
+    use super::*;
+    use std::path::Path;
+    use streaming_iterator::StreamingIterator;
+    use tree_sitter::QueryCursor;
+
+    fn captures(
+        query_for: fn(&LanguageSpec) -> Result<Arc<Query>>,
+        src: &[u8],
+    ) -> Vec<(String, String)> {
+        let spec = lookup_language("dart").unwrap();
+        let query = query_for(&spec).unwrap();
+        let capture_names = query.capture_names();
+        let mut parser = spec.parser().unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        assert!(
+            !tree.root_node().has_error(),
+            "parse error in dart fixture: {}",
+            tree.root_node().to_sexp()
+        );
+        let mut cursor = QueryCursor::new();
+        let mut values = Vec::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), src);
+        while let Some(query_match) = matches.next() {
+            for capture in query_match.captures {
+                values.push((
+                    capture_names[capture.index as usize].to_string(),
+                    capture.node.utf8_text(src).unwrap().to_string(),
+                ));
+            }
+        }
+        values
+    }
+
+    #[test]
+    fn registered_for_dart_packages_source_files_and_shebangs() {
+        let spec = lookup_language("dart").unwrap();
+        assert_eq!(spec.manifests, &["pubspec.yaml"]);
+        assert_eq!(spec.extensions, &["dart"]);
+        assert_eq!(languages_for_manifest("pubspec.yaml"), vec!["dart"]);
+        assert_eq!(
+            detect_language_from_file(Path::new("/repo"), Path::new("/repo/lib/app.dart")).unwrap(),
+            Some("dart")
+        );
+        assert_eq!(
+            detect_language_from_file(
+                Path::new("/repo"),
+                Path::new("/repo/.dart_tool/generated.dart")
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            language_for_shebang_line(b"#!/usr/bin/env dart"),
+            Some("dart")
+        );
+        assert_eq!(language_for_shebang_line(b"#!/usr/bin/dart"), Some("dart"));
+        assert_eq!(language_for_shebang_line(b"#!/usr/bin/standard"), None);
+    }
+
+    #[test]
+    fn captures_dart_symbols_and_references() {
+        let src = br#"library app.orders;
+
+import 'dart:async';
+export 'src/models.dart';
+part 'orders.g.dart';
+
+typedef OrderId = String;
+typedef int CompareOrders(Order a, Order b);
+
+const int defaultLimit = 50;
+final String apiVersion = 'v1';
+
+mixin Auditable {
+  String get auditTag;
+}
+
+enum OrderStatus {
+  pending(0),
+  done(1);
+
+  const OrderStatus(this.code);
+  final int code;
+}
+
+extension OrderExt on Order {
+  bool get isReady => id.isNotEmpty;
+}
+
+extension type const UserId(int raw) implements int {
+  bool get isValid => raw > 0;
+}
+
+sealed class BaseOrder {
+  OrderId get id;
+}
+
+class Order extends BaseOrder with Auditable {
+  Order(this.id);
+  const Order.empty() : id = '';
+  factory Order.fromJson(Map<String, dynamic> json) => Order(json['id'] as String);
+  factory Order.redirect(OrderId id) = _ConcreteOrder.create;
+
+  @override
+  final OrderId id;
+
+  @override
+  String get auditTag => 'order:$id';
+
+  set label(String value) {}
+
+  Order operator +(Order other) => Order('$id+${other.id}');
+
+  String summarize() {
+    String helper() => id;
+    return helper();
+  }
+}
+
+class Combined = BaseOrder with Auditable;
+
+Order createOrder(OrderId id) => Order(id);
+"#;
+
+        let symbols = captures(LanguageSpec::symbol_query, src);
+        let names: Vec<(String, String)> = symbols
+            .iter()
+            .filter(|(k, _)| k.ends_with(".name"))
+            .cloned()
+            .collect();
+
+        for (capture, expected) in [
+            ("namespace.name", "app.orders"),
+            ("type.name", "OrderId"),
+            ("type.name", "CompareOrders"),
+            ("variable.name", "defaultLimit"),
+            ("variable.name", "apiVersion"),
+            ("mixin.name", "Auditable"),
+            ("method.name", "auditTag"),
+            ("enum.name", "OrderStatus"),
+            ("constant.name", "pending"),
+            ("constant.name", "done"),
+            ("method.name", "OrderStatus"),
+            ("variable.name", "code"),
+            ("extension.name", "OrderExt"),
+            ("method.name", "isReady"),
+            ("type.name", "UserId"),
+            ("variable.name", "raw"),
+            ("method.name", "isValid"),
+            ("class.name", "BaseOrder"),
+            ("class.name", "Order"),
+            ("method.name", "Order"),
+            ("method.name", "empty"),
+            ("method.name", "fromJson"),
+            ("method.name", "redirect"),
+            ("variable.name", "id"),
+            ("method.name", "label"),
+            ("method.name", "+"),
+            ("method.name", "summarize"),
+            ("function.name", "helper"),
+            ("class.name", "Combined"),
+            ("function.name", "createOrder"),
+        ] {
+            assert!(
+                names.iter().any(|(c, n)| c == capture && n == expected),
+                "missing ({capture}, {expected}) in {names:?}"
+            );
+        }
+
+        // Named constructors must capture only the constructor name, not duplicate the class name
+        // or leak the redirect target constructor.
+        assert_eq!(
+            names
+                .iter()
+                .filter(|(c, n)| c == "method.name" && n == "Order")
+                .count(),
+            1,
+            "expected exactly one unnamed Order constructor, got {names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|(c, n)| c == "method.name" && n == "create"),
+            "redirect target constructor must not be captured as a declaration: {names:?}"
+        );
+
+        let imports: Vec<&str> = symbols
+            .iter()
+            .filter(|(k, _)| k == "import")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(imports.len(), 3, "expected import/export/part: {imports:?}");
+
+        let refs = captures(LanguageSpec::ref_query, src);
+        assert!(
+            refs.iter().filter(|(_, v)| v == "OrderId").count() >= 4,
+            "missing OrderId refs: {refs:?}"
+        );
+        // String interpolation `$id` should capture `id` without `$`.
+        assert!(
+            refs.iter().filter(|(_, v)| v == "id").count() >= 4,
+            "missing interpolated id refs: {refs:?}"
+        );
+        assert!(
+            !refs.iter().any(|(_, v)| v.starts_with('$')),
+            "dollar prefix should not appear in refs: {refs:?}"
+        );
     }
 }
 

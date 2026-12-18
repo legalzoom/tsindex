@@ -120,6 +120,7 @@ surrounding whitespace, and trailing spaces are normalized.
 | tree-sitter-c-sharp | 0.23.5 | MIT | [61](#license-text-61) |
 | tree-sitter-cpp | 0.23.4 | MIT | [60](#license-text-60) |
 | tree-sitter-css | 0.25.0 | MIT | [62](#license-text-62) |
+| tree-sitter-dart | 0.3.0 | MIT | [96](#license-text-96) |
 | tree-sitter-go | 0.25.0 | MIT | [60](#license-text-60) |
 | tree-sitter-html | 0.23.2 | MIT | [60](#license-text-60) |
 | tree-sitter-java | 0.23.5 | MIT | [63](#license-text-63) |
@@ -5573,6 +5574,34 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
+## License text 96
+
+- [tree-sitter-dart 0.3.0](https://docs.rs/crate/tree-sitter-dart/0.3.0/source/LICENSE)
+
+````text
+MIT License
+
+Copyright (c) 2026 Kasper Overgård Nielsen (kasper@byolimit.com)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+````
+
 [8]: #license-text-8
 [9]: #license-text-9
 [27]: #license-text-27
@@ -5580,6 +5609,7 @@ SOFTWARE.
 [34]: #license-text-34
 [94]: #license-text-94
 [95]: #license-text-95
+[96]: #license-text-96
 
 [notice-src-1]:
   https://docs.rs/crate/foldhash/0.2.0/source/LICENSE

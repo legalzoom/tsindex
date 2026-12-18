@@ -350,3 +350,299 @@ select `order_id` from `orders`;
     );
     Ok(())
 }
+
+#[test]
+fn dart_detects_pubspec_and_indexes_declarations() -> Result<()> {
+    let source = r#"library app.orders;
+
+import 'dart:async';
+export 'src/models.dart';
+part 'orders.g.dart';
+
+typedef OrderId = String;
+typedef int CompareOrders(Order a, Order b);
+
+const int defaultLimit = 50;
+
+mixin Auditable {
+  String get auditTag;
+}
+
+enum OrderStatus {
+  pending(0),
+  done(1);
+
+  const OrderStatus(this.code);
+  final int code;
+}
+
+extension OrderExt on Order {
+  bool get isReady => id.isNotEmpty;
+}
+
+extension type const UserId(int raw) implements int {
+  bool get isValid => raw > 0;
+}
+
+sealed class BaseOrder {
+  OrderId get id;
+}
+
+class Order extends BaseOrder with Auditable {
+  Order.new(this.id);
+  Order.withBody(this.id) {
+    assert(id.isNotEmpty);
+  }
+  const Order.empty() : id = '';
+  factory Order.fromJson(Map<String, dynamic> json) =>
+      Order(json['id'] as String);
+  factory Order.redirect(OrderId id) = _ConcreteOrder.create;
+
+  @override
+  final OrderId id;
+
+  /// Returns a tag suitable for audit logs.
+  @override
+  String get auditTag => 'order:$id';
+
+  set label(String value) {}
+
+  Order operator +(Order other) => Order('$id+${other.id}');
+
+  /// Formats a human-readable summary.
+  @deprecated
+  String summarize() {
+    String helper() => id;
+    return helper();
+  }
+}
+
+class Combined = BaseOrder with Auditable;
+
+Order createOrder(OrderId id) => Order.withBody(id);
+"#;
+
+    let (dir, runtime) = fixture(
+        &["dart"],
+        &[
+            (
+                "pubspec.yaml",
+                "name: orders_app
+environment:
+  sdk: ^3.0.0
+",
+            ),
+            ("lib/orders.dart", source),
+            (
+                ".dart_tool/generated.dart",
+                "class IgnoredGenerated {}
+",
+            ),
+        ],
+    )?;
+
+    let detected = tsindex::detect::detect_languages(dir.path())?;
+    assert_eq!(detected[0].language, "dart");
+    assert_eq!(detected[0].files, 1);
+
+    assert_eq!(
+        runtime.get_symbol(symbol_args("IgnoredGenerated"))?.total,
+        0
+    );
+
+    for (name, kind, qualified) in [
+        ("app.orders", "namespace", None),
+        ("OrderId", "type", None),
+        ("CompareOrders", "type", None),
+        ("defaultLimit", "variable", None),
+        ("Auditable", "mixin", None),
+        ("OrderStatus", "enum", None),
+        ("pending", "constant", Some("OrderStatus.pending")),
+        ("done", "constant", Some("OrderStatus.done")),
+        ("code", "variable", Some("OrderStatus.code")),
+        ("OrderExt", "extension", None),
+        ("isReady", "method", Some("OrderExt.isReady")),
+        ("UserId", "type", None),
+        ("raw", "variable", Some("UserId.raw")),
+        ("isValid", "method", Some("UserId.isValid")),
+        ("BaseOrder", "class", None),
+        ("Order", "class", None),
+        ("withBody", "method", Some("Order.withBody")),
+        ("empty", "method", Some("Order.empty")),
+        ("fromJson", "method", Some("Order.fromJson")),
+        ("redirect", "method", Some("Order.redirect")),
+        ("label", "method", Some("Order.label")),
+        ("+", "method", Some("Order.+")),
+        ("summarize", "method", Some("Order.summarize")),
+        ("helper", "function", Some("Order.summarize.helper")),
+        ("Combined", "class", None),
+        ("createOrder", "function", None),
+    ] {
+        let mut args = symbol_args(name);
+        args.kind = Some(kind.to_string());
+        let found = runtime.get_symbol(args)?;
+        assert!(
+            found
+                .matches
+                .iter()
+                .any(|m| m.qualified.as_deref() == qualified),
+            "expected ({name}, {kind}, {qualified:?}), got {:?}",
+            found.matches
+        );
+    }
+
+    // Annotated method carries its leading `///` docstring and full range including annotation.
+    let mut summarize_args = symbol_args("summarize");
+    summarize_args.include_body = true;
+    let summarize = runtime.get_symbol(summarize_args)?;
+    assert_eq!(summarize.total, 1);
+    assert_eq!(
+        summarize.matches[0].docstring.as_deref(),
+        Some("Formats a human-readable summary.")
+    );
+    let body = summarize.matches[0].body.as_deref().unwrap_or_default();
+    assert!(
+        body.trim_start().starts_with("@deprecated"),
+        "body was: {body}"
+    );
+    assert!(body.contains("return helper();"), "body was: {body}");
+
+    // Outline includes imports when requested and nests class members.
+    let outline = runtime.list_file_outline(serde_json::from_value(serde_json::json!({
+        "file": "lib/orders.dart",
+        "include_imports": true,
+        "include_docstrings": true
+    }))?)?;
+    assert_eq!(outline.language, "dart");
+    let import_count = outline
+        .symbols
+        .iter()
+        .filter(|s| s.kind == "import")
+        .count();
+    assert_eq!(import_count, 3);
+    let order = outline
+        .symbols
+        .iter()
+        .find(|s| s.kind == "class" && s.name == "Order")
+        .expect("Order class in outline");
+    assert!(
+        order
+            .children
+            .iter()
+            .any(|c| c.name == "fromJson" && c.kind == "method")
+    );
+    assert!(order.children.iter().any(|c| {
+        c.name == "auditTag"
+            && c.docstring.as_deref() == Some("Returns a tag suitable for audit logs.")
+    }));
+
+    // Enclosing symbol inside summarize() resolves Order -> summarize.
+    let helper_row = source
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("return helper();"))
+        .unwrap()
+        .0
+        + 1;
+    let enclosing = runtime.enclosing_symbol(serde_json::from_value(serde_json::json!({
+        "file": "lib/orders.dart",
+        "row": helper_row,
+        "depth": 2
+    }))?)?;
+    let chain: Vec<&str> = enclosing.matches.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(chain, vec!["Order", "summarize"]);
+
+    // replace_symbol rewrites an annotated Dart method cleanly.
+    runtime.replace_symbol(serde_json::from_value(serde_json::json!({
+        "file": "lib/orders.dart",
+        "name": "summarize",
+        "qualified": "Order.summarize",
+        "new_body": "  @deprecated
+    String summarize() => 'summary:$id';"
+    }))?)?;
+    let updated = fs::read_to_string(dir.path().join("lib/orders.dart"))?;
+    assert!(updated.contains("String summarize() => 'summary:$id';"));
+    assert!(!updated.contains("String helper() => id;"));
+
+    // Raw tree-sitter query works for language="dart".
+    let query = runtime.query(serde_json::from_value(serde_json::json!({
+        "language": "dart",
+        "query": "(mixin_declaration name: (identifier) @name)",
+        "capture": "name"
+    }))?)?;
+    assert!(!query.partial);
+    assert_eq!(query.captures.len(), 1);
+    assert_eq!(query.captures[0].text, "Auditable");
+
+    Ok(())
+}
+
+#[test]
+fn dart_references_filter_declarations_comments_strings_and_tests() -> Result<()> {
+    let (_dir, runtime) = fixture(
+        &["dart"],
+        &[
+            (
+                "lib/orders.dart",
+                r#"typedef OrderId = String;
+
+class Order {
+  Order(this.id);
+  factory Order.fromJson(Map<String, dynamic> json) =>
+      Order(json['id'] as String);
+  final OrderId id;
+}
+
+// commentOnly should not appear in references.
+String formatOrder(OrderId orderId) {
+  final literal = 'literalOnly';
+  final created = Order.fromJson({'id': orderId});
+  return '$literal:$orderId:${created.id}';
+}
+"#,
+            ),
+            (
+                "lib/orders_test.dart",
+                r#"import 'orders.dart';
+
+void testOrders() {
+  final order = Order.fromJson({'id': '42'});
+  formatOrder(order.id);
+}
+"#,
+            ),
+        ],
+    )?;
+
+    // Declarations excluded by default, included when requested.
+    let mut from_json_uses = refs_args("fromJson", false);
+    from_json_uses.scope = Some("lib/orders.dart".to_string());
+    let from_json_uses = runtime.find_references(from_json_uses)?;
+    assert_eq!(from_json_uses.total, 1);
+
+    let mut from_json_all = refs_args("fromJson", true);
+    from_json_all.scope = Some("lib/orders.dart".to_string());
+    let from_json_all = runtime.find_references(from_json_all)?;
+    assert_eq!(from_json_all.total, 2);
+
+    // Comments and plain string literals do not produce references.
+    for absent in ["commentOnly", "literalOnly", "$orderId"] {
+        assert_eq!(runtime.find_references(refs_args(absent, true))?.total, 0);
+    }
+
+    // String interpolation `$orderId` is indexed as a reference to `orderId`.
+    let mut order_id_refs = refs_args("orderId", true);
+    order_id_refs.scope = Some("lib/orders.dart".to_string());
+    let order_id_refs = runtime.find_references(order_id_refs)?;
+    assert_eq!(order_id_refs.total, 3);
+
+    // exclude_tests filters out `*_test.dart`.
+    let all_format = runtime.find_references(refs_args("formatOrder", false))?;
+    assert_eq!(all_format.total, 1);
+    let mut non_test_format = refs_args("formatOrder", false);
+    non_test_format.exclude_tests = true;
+    let non_test_format = runtime.find_references(non_test_format)?;
+    assert_eq!(non_test_format.total, 0);
+
+    Ok(())
+}

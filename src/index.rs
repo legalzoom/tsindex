@@ -5760,6 +5760,7 @@ fn looks_like_test_path(path: &str) -> bool {
         || (file_name.starts_with("test_") && file_name.ends_with(".py"))
         || file_name.ends_with("_test.go")
         || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_test.dart")
         || file_name.ends_with(".spec.ts")
         || file_name.ends_with(".test.ts")
         || file_name.ends_with(".spec.tsx")
@@ -5776,6 +5777,7 @@ fn looks_like_test_path(path: &str) -> bool {
 /// dependency caches, framework build output, and our own local tool state.
 const WATCH_IGNORED_DIR_COMPONENTS: &[&str] = &[
     ".cache",
+    ".dart_tool",
     ".git",
     ".logs",
     ".next",

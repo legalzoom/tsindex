@@ -508,6 +508,18 @@ environment:
     );
     assert!(body.contains("return helper();"), "body was: {body}");
 
+    let unnamed_constructor_row = source
+        .lines()
+        .position(|line| line.contains("Order.new(this.id)"))
+        .unwrap();
+    let refs = runtime.find_references(refs_args("Order", false))?;
+    assert!(
+        refs.refs
+            .iter()
+            .all(|reference| reference.range.start.0 != unnamed_constructor_row),
+        "the class name in an explicit unnamed constructor is a declaration"
+    );
+
     // Outline includes imports when requested and nests class members.
     let outline = runtime.list_file_outline(serde_json::from_value(serde_json::json!({
         "file": "lib/orders.dart",
@@ -658,12 +670,33 @@ extension type const Token<T>._(T value) {
   T get unwrapped => value;
 }
 
+/// Stores a score.
 extension type Score({required int amount}) {}
+extension type OptionalValue.new([data]) {}
+extension type NamedValue({item}) {}
 
+mixin Logger {
+  log(Object message) {}
+  ping();
+}
+
+class Platform {
+  external Platform();
+  external factory Platform.open();
+}
+
+class Positional([final int size = 1]);
+
+/// Stores coordinates.
 class Point(final int x, int offset, {required var int _y}) {
   final int total = x + offset;
   this : assert(x >= 0) {}
 }
+
+class DocumentedField(
+  /// The width in pixels.
+  final int width
+);
 
 class Named.named(final int flag);
 class Explicit.new(final int code);
@@ -675,6 +708,7 @@ enum Shade.named(final int number) {
 class Traditional {
   Traditional /* unnamed */ ();
   Traditional.named /* named */ ();
+  record(value) {}
   factory Traditional.make /* factory */ () => Traditional.named();
 }
 
@@ -712,6 +746,18 @@ class Concrete implements Redirecting {
         ("unwrapped", "method", Some("Token.unwrapped")),
         ("Score", "method", Some("Score.Score")),
         ("amount", "variable", Some("Score.amount")),
+        (
+            "OptionalValue",
+            "method",
+            Some("OptionalValue.OptionalValue"),
+        ),
+        ("data", "variable", Some("OptionalValue.data")),
+        ("item", "variable", Some("NamedValue.item")),
+        ("size", "variable", Some("Positional.size")),
+        ("log", "method", Some("Logger.log")),
+        ("ping", "method", Some("Logger.ping")),
+        ("Platform", "method", Some("Platform.Platform")),
+        ("open", "method", Some("Platform.open")),
         ("Point", "method", Some("Point.Point")),
         ("x", "variable", Some("Point.x")),
         ("_y", "variable", Some("Point._y")),
@@ -721,6 +767,7 @@ class Concrete implements Redirecting {
         ("number", "variable", Some("Shade.number")),
         ("Traditional", "method", Some("Traditional.Traditional")),
         ("make", "method", Some("Traditional.make")),
+        ("record", "method", Some("Traditional.record")),
         ("Concise", "method", Some("Concise.Concise")),
         ("Constant", "method", Some("Constant.Constant")),
         ("Redirecting", "method", Some("Redirecting.Redirecting")),
@@ -731,6 +778,12 @@ class Concrete implements Redirecting {
         let result = runtime.get_symbol(args)?;
         assert_eq!(result.total, 1, "{name} ({kind}): {:?}", result.matches);
         assert_eq!(result.matches[0].qualified.as_deref(), expected, "{name}");
+        if matches!(
+            (name, kind),
+            ("_" | "Score" | "Point", "method") | ("value" | "amount" | "x", "variable")
+        ) {
+            assert_eq!(result.matches[0].docstring, None, "{name}");
+        }
         let selector = match (name, kind) {
             ("_", "method") => Some("_"),
             ("Explicit", "method") => Some("new"),
@@ -774,6 +827,13 @@ class Concrete implements Redirecting {
     assert_eq!(
         token.matches[0].docstring.as_deref(),
         Some("Wraps a value while retaining its type.")
+    );
+
+    let width = runtime.get_symbol(symbol_args("width"))?;
+    assert_eq!(width.total, 1);
+    assert_eq!(
+        width.matches[0].docstring.as_deref(),
+        Some("The width in pixels.")
     );
 
     let getter = runtime.get_symbol(symbol_args("unwrapped"))?;

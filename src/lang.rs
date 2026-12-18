@@ -321,6 +321,23 @@ pub(crate) fn dart_constructor<'tree>(
     signature: Node<'tree>,
     declaration: Node<'tree>,
 ) -> Option<(Node<'tree>, Node<'tree>)> {
+    let mut cursor = signature.walk();
+    let in_header = matches!(
+        signature.kind(),
+        "primary_constructor" | "extension_type_representation"
+    );
+    if !in_header
+        && let Some(name) = signature
+            .children_by_field_name("name", &mut cursor)
+            .filter(|child| child.kind() == "identifier")
+            .last()
+    {
+        // The grammar also gives some untyped methods this signature shape.
+        // Keep names written in the member, even when it cannot have a
+        // constructor. An explicit C.new uses C's occurrence in the member.
+        return Some((name, declaration));
+    }
+
     let mut owner = signature.parent()?;
     while !matches!(
         owner.kind(),
@@ -332,9 +349,8 @@ pub(crate) fn dart_constructor<'tree>(
         owner = owner.parent()?;
     }
     let owner_name = owner.child_by_field_name("name");
-    let mut cursor = signature.walk();
-    // Dart's grammar assigns the name field to both parts of C.named.
-    // Reading the field excludes comments and the redirect target.
+    // For a header constructor, the grammar stores the selector separately
+    // from the owner name. An omitted selector takes the owner's name.
     let suffix = if signature.kind() == "extension_type_representation" {
         let type_name = owner_name?;
         let mut cursor = type_name.walk();
@@ -350,10 +366,7 @@ pub(crate) fn dart_constructor<'tree>(
         Some(node) if node.kind() == "extension_type_name" => dart_type_name(node)?,
         node => node?,
     };
-    let range = if matches!(
-        signature.kind(),
-        "primary_constructor" | "extension_type_representation"
-    ) {
+    let range = if in_header {
         // A header constructor shares its header with the type and its
         // declaring parameters. Keep the navigation position on its selector
         // (or opening parenthesis) so induced fields remain type members.
@@ -651,7 +664,10 @@ pub fn all_languages() -> Vec<LanguageSpec> {
                 (extension_type_declaration name: (identifier) @type.name) @type.def
                 (extension_type_representation name: (identifier) @variable.name) @variable.def
                 (extension_type_representation
-                    (optional_formal_parameters (formal_parameter name: (identifier) @variable.name) @variable.def))
+                    (optional_formal_parameters [
+                        (formal_parameter name: (identifier) @variable.name)
+                        (formal_parameter !name (identifier) @variable.name)
+                    ] @variable.def))
                 (extension_type_representation) @dart.constructor @method.def
                 (type_alias (type_identifier) @type.name) @type.def
                 (function_declaration signature: (function_signature name: (identifier) @function.name)) @function.def

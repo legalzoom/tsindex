@@ -4960,6 +4960,21 @@ fn extract_docstring(
         }
     }
 
+    if spec.id == "dart"
+        && matches!(
+            node.kind(),
+            "primary_constructor" | "extension_type_representation" | "formal_parameter"
+        )
+    {
+        // A symbol in a type header may share the type's source line.
+        // A standalone leading comment belongs to that type.
+        let start = node.start_byte();
+        let line_start = start - node.start_position().column;
+        if !source[line_start..start].trim_ascii().is_empty() {
+            return None;
+        }
+    }
+
     if scan_row == 0 {
         return None;
     }

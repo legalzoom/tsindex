@@ -467,6 +467,7 @@ environment:
         ("isValid", "method", Some("UserId.isValid")),
         ("BaseOrder", "class", None),
         ("Order", "class", None),
+        ("Order", "method", Some("Order.Order")),
         ("withBody", "method", Some("Order.withBody")),
         ("empty", "method", Some("Order.empty")),
         ("fromJson", "method", Some("Order.fromJson")),
@@ -644,5 +645,317 @@ void testOrders() {
     let non_test_format = runtime.find_references(non_test_format)?;
     assert_eq!(non_test_format.total, 0);
 
+    Ok(())
+}
+
+#[test]
+fn dart_constructor_names_and_fields_follow_their_owners() -> Result<()> {
+    let source = r#"extension type const Token<T>._(T value) {
+  /** Returns the representation.
+      A second line without a leading star. */
+  T get unwrapped => value;
+}
+
+extension type Score({required int amount}) {}
+
+class Point(final int x, int offset, {required var int _y}) {
+  final int total = x + offset;
+  this : assert(x >= 0) {}
+}
+
+class Named.named(final int flag);
+class Explicit.new(final int code);
+
+enum Shade.named(final int number) {
+  bright.named(1);
+}
+
+class Traditional {
+  Traditional /* unnamed */ ();
+  Traditional.named /* named */ ();
+  factory Traditional.make /* factory */ () => Traditional.named();
+}
+
+class Concise {
+  new();
+  new named() : this();
+}
+
+class Constant {
+  const new();
+  const new named() : this();
+}
+
+abstract class Redirecting {
+  factory() = Concrete;
+  factory named() = Concrete.target;
+}
+
+class Concrete implements Redirecting {
+  Concrete();
+  Concrete.target();
+}
+"#;
+    let (_dir, runtime) = fixture(&["dart"], &[("lib/constructors.dart", source)])?;
+    let errors = runtime.query(serde_json::from_value(serde_json::json!({
+        "language": "dart",
+        "query": "[(ERROR) (MISSING)] @error"
+    }))?)?;
+    assert!(errors.captures.is_empty(), "{:?}", errors.captures);
+
+    for (name, kind, expected) in [
+        ("Token", "type", None),
+        ("_", "method", Some("Token._")),
+        ("value", "variable", Some("Token.value")),
+        ("unwrapped", "method", Some("Token.unwrapped")),
+        ("Score", "method", Some("Score.Score")),
+        ("amount", "variable", Some("Score.amount")),
+        ("Point", "method", Some("Point.Point")),
+        ("x", "variable", Some("Point.x")),
+        ("_y", "variable", Some("Point._y")),
+        ("flag", "variable", Some("Named.flag")),
+        ("code", "variable", Some("Explicit.code")),
+        ("Explicit", "method", Some("Explicit.Explicit")),
+        ("number", "variable", Some("Shade.number")),
+        ("Traditional", "method", Some("Traditional.Traditional")),
+        ("make", "method", Some("Traditional.make")),
+        ("Concise", "method", Some("Concise.Concise")),
+        ("Constant", "method", Some("Constant.Constant")),
+        ("Redirecting", "method", Some("Redirecting.Redirecting")),
+        ("target", "method", Some("Concrete.target")),
+    ] {
+        let mut args = symbol_args(name);
+        args.kind = Some(kind.into());
+        let result = runtime.get_symbol(args)?;
+        assert_eq!(result.total, 1, "{name} ({kind}): {:?}", result.matches);
+        assert_eq!(result.matches[0].qualified.as_deref(), expected, "{name}");
+        let selector = match (name, kind) {
+            ("_", "method") => Some("_"),
+            ("Explicit", "method") => Some("new"),
+            ("Score" | "Point", "method") => Some("("),
+            _ => None,
+        };
+        if let Some(selector) = selector {
+            let range = &result.matches[0].range;
+            assert_eq!(range.start.0, range.end.0);
+            let line = source.lines().nth(range.start.0).unwrap();
+            assert_eq!(&line[range.start.1..range.end.1], selector);
+        }
+    }
+
+    let mut named = symbol_args("named");
+    named.kind = Some("method".into());
+    let found = runtime.get_symbol(named)?;
+    let mut qualifiers: Vec<_> = found
+        .matches
+        .iter()
+        .map(|symbol| symbol.qualified.as_deref().unwrap())
+        .collect();
+    qualifiers.sort_unstable();
+    assert_eq!(
+        qualifiers,
+        [
+            "Concise.named",
+            "Constant.named",
+            "Named.named",
+            "Redirecting.named",
+            "Shade.named",
+            "Traditional.named",
+        ]
+    );
+    // "offset" is a constructor parameter without var/final. "bright" is
+    // an enum entry using a named constructor, so neither is another method.
+    assert_eq!(runtime.get_symbol(symbol_args("offset"))?.total, 0);
+    let mut phantom = symbol_args("_");
+    phantom.kind = Some("type".into());
+    assert_eq!(runtime.get_symbol(phantom)?.total, 0);
+
+    let getter = runtime.get_symbol(symbol_args("unwrapped"))?;
+    assert_eq!(
+        getter.matches[0].docstring.as_deref(),
+        Some("Returns the representation.\nA second line without a leading star.")
+    );
+    let refs = runtime.find_references(refs_args("value", false))?;
+    assert!(
+        refs.refs
+            .iter()
+            .any(|reference| reference.context == "identifier"),
+        "getter body should contain a value reference: {refs:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn dart_multi_binding_edits_leave_all_bindings_intact() -> Result<()> {
+    let source =
+        "const int a = 1, b = 2;\nclass Pair {\n  int left = 3, right = 4;\n  int alone = 5;\n}\n";
+    let (dir, runtime) = fixture(&["dart"], &[("pair.dart", source)])?;
+    let path = dir.path().join("pair.dart");
+    for (name, qualified) in [("a", "a"), ("left", "Pair.left")] {
+        let request = serde_json::from_value(serde_json::json!({
+            "file": "pair.dart",
+            "kind": "variable",
+            "name": name,
+            "qualified": qualified,
+            "new_body": format!("int {name} = 7;")
+        }))?;
+        let error = runtime.replace_symbol(request).unwrap_err();
+        assert!(
+            error.to_string().contains("shares its declaration"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&path)?, source);
+    }
+    runtime.replace_symbol(serde_json::from_value(serde_json::json!({
+        "file": "pair.dart",
+        "kind": "variable",
+        "name": "alone",
+        "qualified": "Pair.alone",
+        "new_body": "  int alone = 6;"
+    }))?)?;
+    assert_eq!(
+        fs::read_to_string(path)?,
+        source.replace("alone = 5", "alone = 6")
+    );
+    Ok(())
+}
+
+#[test]
+fn dart_manifest_detection_ignores_cached_packages() -> Result<()> {
+    let dir = tempdir()?;
+    let cache = dir.path().join(".dart_tool/nested");
+    fs::create_dir_all(&cache)?;
+    fs::write(cache.join("pubspec.yaml"), "name: cached\n")?;
+    fs::write(cache.join("snapshot.dart"), "class Snapshot {}\n")?;
+    assert!(tsindex::detect::detect_languages(dir.path())?.is_empty());
+
+    fs::write(dir.path().join("pubspec.yaml"), "name: real_package\n")?;
+    let languages = tsindex::detect::detect_languages(dir.path())?;
+    assert_eq!(languages[0].language, "dart");
+    assert_eq!(languages[0].files, 0);
+    assert_eq!(languages[1].language, "yaml");
+    Ok(())
+}
+
+#[test]
+fn dart_named_and_uri_parts_follow_incremental_updates() -> Result<()> {
+    let (dir, runtime) = fixture(
+        &["dart"],
+        &[
+            (
+                "lib/app.dart",
+                "library sample.app;\npart 'by_name.dart';\npart 'by_uri.dart';\n",
+            ),
+            (
+                "lib/by_name.dart",
+                "part of sample.app;\nclass NamedPart {}\n",
+            ),
+            ("lib/by_uri.dart", "part of 'app.dart';\nclass UriPart {}\n"),
+        ],
+    )?;
+    let refs = runtime.find_references(refs_args("sample.app", false))?;
+    assert_eq!(refs.total, 1);
+    assert_eq!(refs.refs[0].file, "lib/by_name.dart");
+    assert_eq!(refs.refs[0].context, "import");
+    assert_eq!(
+        runtime
+            .find_references(refs_args("sample.app", true))?
+            .total,
+        2
+    );
+
+    for file in ["lib/by_name.dart", "lib/by_uri.dart"] {
+        let outline = runtime.list_file_outline(serde_json::from_value(serde_json::json!({
+            "file": file,
+            "include_imports": true
+        }))?)?;
+        assert_eq!(outline.symbols[0].kind, "import");
+        assert!(outline.symbols[0].name.starts_with("part of "));
+    }
+    fs::write(
+        dir.path().join("lib/by_uri.dart"),
+        "part of 'app.dart';\nclass UpdatedPart {}\n",
+    )?;
+    let update = runtime.build(true, None)?;
+    assert_eq!(update.indexed, 1);
+    assert_eq!(runtime.get_symbol(symbol_args("UpdatedPart"))?.total, 1);
+    assert_eq!(runtime.get_symbol(symbol_args("UriPart"))?.total, 0);
+    Ok(())
+}
+
+#[test]
+fn dart_references_cover_records_cascades_and_contextual_enum_values() -> Result<()> {
+    let source = r#"enum Status { idle, ready }
+typedef Snapshot = ({Status status, int count});
+
+class Counter {
+  int _count = 0;
+  int get count => _count;
+  set count(int value) => _count = value;
+  int operator [](int index) => count + index;
+  void operator []=(int index, int value) => _count = value;
+}
+
+extension on String {
+  bool get isBlank => trim().isEmpty;
+}
+
+Snapshot read(Counter? counter) {
+  counter?..count = 1
+          ..count = 2;
+  return (status: .ready, count: counter?[0] ?? 0);
+}
+
+String describe(Snapshot snapshot) => switch (snapshot) {
+  (status: .ready, count: final n) => 'count=$n:${n.toString()}',
+  _ => r'$rawOnly',
+};
+"#;
+    let (_dir, runtime) = fixture(&["dart"], &[("lib/snapshot.dart", source)])?;
+    let errors = runtime.query(serde_json::from_value(serde_json::json!({
+        "language": "dart",
+        "query": "[(ERROR) (MISSING)] @error"
+    }))?)?;
+    assert!(errors.captures.is_empty(), "{:?}", errors.captures);
+
+    for (name, expected) in [
+        ("[]", Some("Counter.[]")),
+        ("[]=", Some("Counter.[]=")),
+        ("isBlank", None),
+    ] {
+        let result = runtime.get_symbol(symbol_args(name))?;
+        assert_eq!(result.total, 1, "{name}");
+        assert_eq!(result.matches[0].qualified.as_deref(), expected);
+    }
+    let mut accessors = symbol_args("count");
+    accessors.kind = Some("method".into());
+    let accessors = runtime.get_symbol(accessors)?;
+    assert_eq!(accessors.total, 2);
+    assert!(
+        accessors
+            .matches
+            .iter()
+            .all(|symbol| symbol.qualified.as_deref() == Some("Counter.count"))
+    );
+
+    let ready = runtime.find_references(refs_args("ready", false))?;
+    let rows: Vec<_> = ready
+        .refs
+        .iter()
+        .map(|reference| reference.range.start.0)
+        .collect();
+    assert_eq!(rows, [0, 18, 22]);
+    let value = runtime.find_references(refs_args("n", false))?;
+    assert!(
+        value
+            .refs
+            .iter()
+            .any(|reference| reference.context == "call"),
+        "braced interpolation should retain call context"
+    );
+    assert_eq!(
+        runtime.find_references(refs_args("rawOnly", true))?.total,
+        0
+    );
     Ok(())
 }

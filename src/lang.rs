@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Result, anyhow};
-use tree_sitter::{Language, Parser, Query};
+use tree_sitter::{Language, Node, Parser, Query};
 
 #[derive(Clone)]
 pub struct LanguageSpec {
@@ -184,19 +184,18 @@ pub fn detect_language_from_file(root: &Path, path: &Path) -> Result<Option<&'st
 /// pulling a whole (potentially huge) file into memory just to look at line 1.
 const SHEBANG_PROBE_BYTES: usize = 256;
 
-/// Extract the shebang line from `path` as lowercased ASCII bytes, or `None`
+/// Extract the shebang line from `path` as raw bytes, or `None`
 /// when the file can't be read, doesn't start with `#!`, or is otherwise not a
 /// shebang script. Reading is bounded to [`SHEBANG_PROBE_BYTES`] and done on
-/// raw bytes so invalid UTF-8 never trips detection — a shebang is pure ASCII,
-/// so a byte-substring match is exact and encoding-agnostic. Lowercasing once
-/// here keeps the match case-insensitive (`#!/usr/bin/env SH` counts as sh).
+/// raw bytes so invalid UTF-8 never trips detection. Preserve the case of
+/// options such as `env -S` while matching interpreter names case-insensitively.
 fn read_shebang_line(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
 
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = vec![0_u8; SHEBANG_PROBE_BYTES];
     let read = file.read(&mut buf).ok()?;
-    let mut line = buf[..read]
+    let line = buf[..read]
         .split(|byte| *byte == b'\n')
         .next()
         .unwrap_or_default()
@@ -204,25 +203,27 @@ fn read_shebang_line(path: &Path) -> Option<Vec<u8>> {
     if !line.starts_with(b"#!") {
         return None;
     }
-    line.make_ascii_lowercase();
     Some(line)
 }
 
-/// The language a shebang line points at, matched case-insensitively on
-/// lowercased bytes. Shared by `detect_shebang_language` (extensionless files)
+/// The language a shebang line points at, with case-insensitive interpreter
+/// matching. Shared by `detect_shebang_language` (extensionless files)
 /// and `has_matching_shebang` (detection confirmation in `detect.rs`) so the
 /// two paths can't drift. `env sh` (POSIX shell) counts as bash, matching how
 /// shells are used in the wild.
 pub(crate) fn language_for_shebang_line(line: &[u8]) -> Option<&'static str> {
-    let contains = |needle: &[u8]| line.windows(needle.len()).any(|window| window == needle);
-    if contains(b"python") {
+    let contains = |needle: &[u8]| {
+        line.windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    };
+    if dart_shebang(line) {
+        Some("dart")
+    } else if contains(b"python") {
         Some("python")
     } else if contains(b"ruby") {
         Some("ruby")
     } else if contains(b"node") {
         Some("javascript")
-    } else if contains(b"/dart") || contains(b" dart") {
-        Some("dart")
     } else if contains(b"bash")
         || contains(b"zsh")
         || contains(b"dash")
@@ -233,6 +234,36 @@ pub(crate) fn language_for_shebang_line(line: &[u8]) -> Option<&'static str> {
         Some("bash")
     } else {
         None
+    }
+}
+
+fn dart_shebang(line: &[u8]) -> bool {
+    fn executable(command: &[u8]) -> &[u8] {
+        command
+            .rsplit(|byte| *byte == b'/')
+            .next()
+            .unwrap_or(command)
+    }
+
+    let Some(line) = line.strip_prefix(b"#!") else {
+        return false;
+    };
+    let mut words = line
+        .split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty());
+    // Inspect the executable before other language heuristics inspect its
+    // arguments. A shell script path may contain "dart", and a Dart script
+    // path may itself mention a different interpreter.
+    match words.next().map(executable) {
+        Some(command) if command.eq_ignore_ascii_case(b"dart") => true,
+        Some(command) if command.eq_ignore_ascii_case(b"env") => {
+            let command = match words.next() {
+                Some(b"-S" | b"--split-string") => words.next(),
+                command => command,
+            };
+            command.is_some_and(|command| executable(command).eq_ignore_ascii_case(b"dart"))
+        }
+        _ => false,
     }
 }
 
@@ -252,6 +283,64 @@ pub(crate) fn shebang_matches(path: &Path, language: &str) -> bool {
         .as_deref()
         .and_then(language_for_shebang_line)
         .is_some_and(|detected| detected == language)
+}
+
+pub(crate) fn dart_type_name(node: Node<'_>) -> Option<Node<'_>> {
+    // The extension type name wrapper also contains its optional constructor
+    // suffix. Only the first identifier names the type.
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| child.kind() == "identifier")
+}
+
+pub(crate) fn dart_constructor<'tree>(
+    signature: Node<'tree>,
+    declaration: Node<'tree>,
+) -> Option<(Node<'tree>, Node<'tree>)> {
+    let mut owner = signature.parent()?;
+    while !matches!(
+        owner.kind(),
+        "class_declaration"
+            | "enum_declaration"
+            | "extension_type_declaration"
+            | "extension_declaration"
+    ) {
+        owner = owner.parent()?;
+    }
+    let owner_name = owner.child_by_field_name("name");
+    let mut cursor = signature.walk();
+    // Dart's grammar assigns the name field to both parts of C.named.
+    // Reading the field excludes comments and the redirect target.
+    let suffix = if signature.kind() == "extension_type_representation" {
+        let type_name = owner_name?;
+        let mut cursor = type_name.walk();
+        type_name
+            .children(&mut cursor)
+            .filter(|child| matches!(child.kind(), "identifier" | "new"))
+            .nth(1)
+    } else {
+        signature.children_by_field_name("name", &mut cursor).last()
+    };
+    let named = suffix.filter(|node| node.kind() == "identifier");
+    let name = match named.or(owner_name) {
+        Some(node) if node.kind() == "extension_type_name" => dart_type_name(node)?,
+        node => node?,
+    };
+    let range = if matches!(
+        signature.kind(),
+        "primary_constructor" | "extension_type_representation"
+    ) {
+        // A header constructor shares its header with the type and its
+        // declaring parameters. Keep the navigation position on its selector
+        // (or opening parenthesis) so induced fields remain type members.
+        let parameters = signature
+            .child_by_field_name("parameters")
+            .unwrap_or(signature);
+        suffix.or_else(|| parameters.child(0))?
+    } else {
+        declaration
+    };
+    Some((name, range))
 }
 
 pub fn all_languages() -> Vec<LanguageSpec> {
@@ -534,9 +623,12 @@ pub fn all_languages() -> Vec<LanguageSpec> {
                 (enum_declaration name: (identifier) @enum.name) @enum.def
                 (enum_entry name: (identifier) @constant.name) @constant.def
                 (extension_declaration name: (identifier) @extension.name) @extension.def
-                (extension_type_declaration name: (extension_type_name (identifier) @type.name)) @type.def
+                (extension_type_declaration name: (extension_type_name) @type.name) @type.def
                 (extension_type_declaration name: (identifier) @type.name) @type.def
                 (extension_type_representation name: (identifier) @variable.name) @variable.def
+                (extension_type_representation
+                    (optional_formal_parameters (formal_parameter name: (identifier) @variable.name) @variable.def))
+                (extension_type_representation) @dart.constructor @method.def
                 (type_alias (type_identifier) @type.name) @type.def
                 (function_declaration signature: (function_signature name: (identifier) @function.name)) @function.def
                 (getter_declaration signature: (getter_signature name: (identifier) @function.name)) @function.def
@@ -552,23 +644,26 @@ pub fn all_languages() -> Vec<LanguageSpec> {
                 (method_declaration signature: (method_signature (getter_signature name: (identifier) @method.name))) @method.def
                 (method_declaration signature: (method_signature (setter_signature name: (identifier) @method.name))) @method.def
                 (method_declaration signature: (method_signature (operator_signature operator: _ @method.name))) @method.def
-                (method_declaration signature: (method_signature (constructor_signature name: (identifier) @method.name . parameters: (formal_parameter_list)))) @method.def
-                (method_declaration signature: (method_signature (constructor_signature name: (identifier) @method.name . "." . "new"))) @method.def
-                (method_declaration signature: (method_signature (factory_constructor_signature name: (identifier) @method.name . parameters: (formal_parameter_list)))) @method.def
-                (method_declaration signature: (method_signature (factory_constructor_signature name: (identifier) @method.name . "." . "new"))) @method.def
                 (member_declaration (declaration (function_signature name: (identifier) @method.name))) @method.def
                 (member_declaration (declaration (getter_signature name: (identifier) @method.name))) @method.def
                 (member_declaration (declaration (setter_signature name: (identifier) @method.name))) @method.def
                 (member_declaration (declaration (operator_signature operator: _ @method.name))) @method.def
-                (member_declaration (declaration (constructor_signature name: (identifier) @method.name . parameters: (formal_parameter_list)))) @method.def
-                (member_declaration (declaration (constructor_signature name: (identifier) @method.name . "." . "new"))) @method.def
-                (member_declaration (declaration (constant_constructor_signature name: (identifier) @method.name . parameters: (formal_parameter_list)))) @method.def
-                (member_declaration (declaration (constant_constructor_signature name: (identifier) @method.name . "." . "new"))) @method.def
-                (member_declaration (declaration (factory_constructor_signature name: (identifier) @method.name . parameters: (formal_parameter_list)))) @method.def
-                (member_declaration (declaration (factory_constructor_signature name: (identifier) @method.name . "." . "new"))) @method.def
-                (member_declaration (declaration (redirecting_factory_constructor_signature name: (identifier) @method.name . parameters: (formal_parameter_list)))) @method.def
-                (member_declaration (declaration (redirecting_factory_constructor_signature name: (identifier) @method.name . "." . "new"))) @method.def
-                (primary_constructor name: (identifier) @method.name) @method.def
+                (method_declaration signature: (method_signature [
+                    (constructor_signature)
+                    (factory_constructor_signature)
+                ] @dart.constructor)) @method.def
+                (member_declaration (declaration [
+                    (constructor_signature)
+                    (constant_constructor_signature)
+                    (factory_constructor_signature)
+                    (redirecting_factory_constructor_signature)
+                ] @dart.constructor)) @method.def
+                (primary_constructor) @dart.constructor @method.def
+                (primary_constructor parameters: (formal_parameter_list
+                    (formal_parameter ["var" "final"] name: (identifier) @variable.name) @variable.def))
+                (primary_constructor parameters: (formal_parameter_list
+                    (optional_formal_parameters
+                        (formal_parameter ["var" "final"] name: (identifier) @variable.name) @variable.def)))
                 (member_declaration (declaration (static_final_declaration_list (static_final_declaration name: (identifier) @variable.name)))) @variable.def
                 (member_declaration (declaration (initialized_identifier_list (initialized_identifier name: (identifier) @variable.name)))) @variable.def
                 (member_declaration (declaration (identifier_list (identifier) @variable.name))) @variable.def
@@ -577,6 +672,8 @@ pub fn all_languages() -> Vec<LanguageSpec> {
                 (identifier) @ref
                 (type_identifier) @ref
                 (identifier_dollar_escaped) @ref
+                (library_name (dotted_identifier_list) @ref)
+                (part_of_directive (dotted_identifier_list) @ref)
             "#,
             decorator_wrappers: &[],
         },
@@ -952,8 +1049,20 @@ mod dart_smoke {
             language_for_shebang_line(b"#!/usr/bin/env dart"),
             Some("dart")
         );
-        assert_eq!(language_for_shebang_line(b"#!/usr/bin/dart"), Some("dart"));
-        assert_eq!(language_for_shebang_line(b"#!/usr/bin/standard"), None);
+        for (line, expected) in [
+            ("#!/usr/bin/dart", Some("dart")),
+            ("#!/usr/bin/env -S dart run node.dart", Some("dart")),
+            ("#!/bin/sh /dart-task", Some("bash")),
+            ("#!/usr/bin/env dartboard", None),
+            ("#!/opt/dart-sdk/bin/dartfmt", None),
+            ("#!/usr/bin/standard", None),
+        ] {
+            assert_eq!(
+                language_for_shebang_line(line.as_bytes()),
+                expected,
+                "{line}"
+            );
+        }
     }
 
     #[test]
@@ -1039,7 +1148,6 @@ Order createOrder(OrderId id) => Order(id);
             ("enum.name", "OrderStatus"),
             ("constant.name", "pending"),
             ("constant.name", "done"),
-            ("method.name", "OrderStatus"),
             ("variable.name", "code"),
             ("extension.name", "OrderExt"),
             ("method.name", "isReady"),
@@ -1048,10 +1156,6 @@ Order createOrder(OrderId id) => Order(id);
             ("method.name", "isValid"),
             ("class.name", "BaseOrder"),
             ("class.name", "Order"),
-            ("method.name", "Order"),
-            ("method.name", "empty"),
-            ("method.name", "fromJson"),
-            ("method.name", "redirect"),
             ("variable.name", "id"),
             ("method.name", "label"),
             ("method.name", "+"),
@@ -1065,23 +1169,6 @@ Order createOrder(OrderId id) => Order(id);
                 "missing ({capture}, {expected}) in {names:?}"
             );
         }
-
-        // Named constructors must capture only the constructor name, not duplicate the class name
-        // or leak the redirect target constructor.
-        assert_eq!(
-            names
-                .iter()
-                .filter(|(c, n)| c == "method.name" && n == "Order")
-                .count(),
-            1,
-            "expected exactly one unnamed Order constructor, got {names:?}"
-        );
-        assert!(
-            !names
-                .iter()
-                .any(|(c, n)| c == "method.name" && n == "create"),
-            "redirect target constructor must not be captured as a declaration: {names:?}"
-        );
 
         let imports: Vec<&str> = symbols
             .iter()

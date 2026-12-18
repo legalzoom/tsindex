@@ -101,6 +101,9 @@ fn discover_manifests(root: &Path) -> Result<Vec<String>> {
     builder.git_exclude(true);
     builder.git_global(true);
     builder.add_custom_ignore_filename(".tsindexignore");
+    // Cache contents should not vote for a language through package manifests
+    // after the source-file detector has already excluded them.
+    builder.filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".dart_tool");
     for result in builder.build() {
         let entry = match result {
             Ok(entry) => entry,

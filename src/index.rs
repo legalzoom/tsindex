@@ -20,7 +20,9 @@ use tree_sitter::{Node, Parser, Query, QueryCapture, QueryCursor};
 use crate::config::{RepoConfig, ServerConfig, TsIndexConfig};
 use crate::detect::detect_languages;
 use crate::ignore_inputs::{IgnoreInputs, existing_parent as existing_watch_parent};
-use crate::lang::{LanguageSpec, detect_language_from_file, lookup_language};
+use crate::lang::{
+    LanguageSpec, dart_constructor, dart_type_name, detect_language_from_file, lookup_language,
+};
 use crate::model::{
     Diagnostic, EnclosingHit, EnclosingSymbolResponse, FileOutlineResponse, FileRefCount,
     FindReferencesResponse, GetSymbolResponse, IndexedSymbol, NameRefCount, OutlineSymbol,
@@ -1694,6 +1696,32 @@ impl Runtime {
             ));
         }
         let (target, _) = matches.remove(0);
+        // Dart indexes each binding of a comma-separated declaration, with
+        // the full statement as its retrieval range. Editing one such symbol
+        // as a whole statement could silently remove the sibling bindings.
+        if spec.id == "dart"
+            && target.kind == "variable"
+            && parsed.symbols.iter().any(|other| {
+                other.kind == "variable"
+                    && other.name != target.name
+                    && (
+                        other.start_row,
+                        other.start_col,
+                        other.end_row,
+                        other.end_col,
+                    ) == (
+                        target.start_row,
+                        target.start_col,
+                        target.end_row,
+                        target.end_col,
+                    )
+            })
+        {
+            return Err(anyhow!(
+                "Dart variable `{}` shares its declaration with other variables; edit the declaration as a whole",
+                target.name
+            ));
+        }
         let old_range = SourceRange {
             start: RangePoint(target.start_row, target.start_col),
             end: RangePoint(target.end_row, target.end_col),
@@ -4581,10 +4609,13 @@ fn extract_symbols(
         let mut name_node = None;
         let mut name_capture = None;
         let mut def_node = None;
+        let mut constructor = None;
         let mut kind = None;
         for capture in matched.captures {
             let capture_name = &capture_names[capture.index as usize];
-            if capture_name.ends_with(".name") {
+            if *capture_name == "dart.constructor" {
+                constructor = Some(capture.node);
+            } else if capture_name.ends_with(".name") {
                 name_node = Some(capture.node);
                 name_capture = Some(capture_name.to_string());
             } else if capture_name.ends_with(".def") || *capture_name == "import" {
@@ -4617,21 +4648,33 @@ fn extract_symbols(
         let Some(node) = def_node else {
             continue;
         };
-        let Some(name_node) = name_node else {
-            continue;
-        };
-        let Some(kind_capture) = name_capture else {
-            continue;
+        let (name_node, range_node, kind) = if let Some(signature) = constructor {
+            let Some((name, range)) = dart_constructor(signature, node) else {
+                continue;
+            };
+            (name, range, "method")
+        } else {
+            let (Some(name), Some(kind)) = (name_node, name_capture.as_deref()) else {
+                continue;
+            };
+            let name = if name.kind() == "extension_type_name" {
+                let Some(name) = dart_type_name(name) else {
+                    continue;
+                };
+                name
+            } else {
+                name
+            };
+            (name, node, kind.trim_end_matches(".name"))
         };
         let name = name_node.utf8_text(source).unwrap_or_default().to_string();
-        let kind = kind_capture.trim_end_matches(".name").to_string();
         // Value bindings keep their defining occurrence in find_references:
         // a JSON/YAML key, a Make target, or a variable assignment *is* the
         // hit a "where is X set" search wants, and every assignment is a
         // symbol so tagging them would hide all writes. Only declarations of
         // named entities (functions, types, classes, …) are echo noise.
         if !matches!(
-            kind.as_str(),
+            kind,
             "variable" | "key" | "anchor" | "target" | "property" | "constant"
         ) {
             name_spans.insert((name_node.start_byte(), name_node.end_byte()));
@@ -4643,7 +4686,7 @@ fn extract_symbols(
         // such a wrapper, expand its range upward so the recorded symbol
         // includes the decorator block. signature extraction continues to
         // use the inner node so it remains decorator-free.
-        let range_node = expand_to_decorator_wrapper(spec, node);
+        let range_node = expand_to_decorator_wrapper(spec, range_node);
         let mut start = range_node.start_position();
         // ponytail: Rust is the one grammar that puts outer attributes
         // (`#[derive]`, `#[test]`, …) as preceding *siblings* rather than in
@@ -4666,7 +4709,7 @@ fn extract_symbols(
         // a `#[derive]` still attaches to the struct below it.
         let docstring = extract_docstring(spec, node, start.row, source, &lines);
         symbols.push(ExtractedSymbol {
-            kind,
+            kind: kind.to_string(),
             name,
             start_row: start.row,
             start_col: start.column,
@@ -4776,14 +4819,22 @@ fn classify_reference(node: Node<'_>) -> &'static str {
     let mut current = Some(node);
     while let Some(item) = current {
         let kind = item.kind();
-        if kind.contains("import") || kind.contains("use_declaration") {
+        if kind.contains("import")
+            || kind.contains("use_declaration")
+            || matches!(
+                kind,
+                "library_export" | "part_directive" | "part_of_directive"
+            )
+        {
             return "import";
         }
         // Java `method_invocation` / C# `invocation_expression` are calls too.
         if kind.contains("call") || kind.contains("invocation") || kind == "command" {
             return "call";
         }
-        if kind.contains("type") || kind.contains("annotation") {
+        if (kind.contains("type") && kind != "extension_type_declaration")
+            || kind.contains("annotation")
+        {
             return "type-ref";
         }
         if kind.contains("assignment") || kind.contains("declarator") {
@@ -4874,6 +4925,38 @@ fn extract_docstring(
         }
         if !content.is_empty() {
             return Some(content);
+        }
+    }
+
+    if spec.id == "dart"
+        && source[..node.start_byte()]
+            .trim_ascii_end()
+            .ends_with(b"*/")
+    {
+        // Walking to the preceding named sibling costs more for late nodes.
+        // Only pay for that walk when the source ends in a block comment.
+        // The comment may precede a member wrapper around the method node.
+        let declaration = node
+            .parent()
+            .filter(|parent| parent.kind() == "member_declaration")
+            .unwrap_or(node);
+        if let Some(comment) = declaration
+            .prev_named_sibling()
+            .filter(|sibling| sibling.kind() == "documentation_comment")
+            && let Ok(text) = comment.utf8_text(source)
+            && let Some(block) = text
+                .strip_prefix("/**")
+                .and_then(|text| text.strip_suffix("*/"))
+        {
+            let doc = block
+                .lines()
+                .map(|line| {
+                    let line = line.trim();
+                    line.strip_prefix('*').unwrap_or(line).trim_start()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Some(doc.trim().to_string());
         }
     }
 
@@ -7106,6 +7189,11 @@ mod tests {
         ));
         assert!(!watch_path_is_relevant(
             &repo.join("node_modules/pkg/index.js"),
+            &db_dir,
+            &workspaces
+        ));
+        assert!(!watch_path_is_relevant(
+            &repo.join(".dart_tool/generated/model.dart"),
             &db_dir,
             &workspaces
         ));

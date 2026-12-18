@@ -5,15 +5,15 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from typing import List, Tuple
+from unittest.mock import patch
 
 import version
-
 
 SAMPLE_CARGO_TOML = """[package]
 name = "tsindex"
@@ -48,7 +48,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 """
 
 
-def run_cli(argv: List[str]) -> Tuple[int, str, str]:
+def run_cli(argv: list[str]) -> tuple[int, str, str]:
     stdout = io.StringIO()
     stderr = io.StringIO()
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -73,7 +73,15 @@ class SemVerTests(unittest.TestCase):
         self.assertEqual(version.detect_bump(base, (2, 1, 4)), "patch")
         self.assertEqual(version.detect_bump(base, (2, 2, 0)), "minor")
         self.assertEqual(version.detect_bump(base, (3, 0, 0)), "major")
-        for invalid in ((2, 1, 3), (2, 1, 2), (2, 1, 5), (2, 2, 1), (2, 3, 0), (3, 1, 0), (4, 0, 0)):
+        for invalid in (
+            (2, 1, 3),
+            (2, 1, 2),
+            (2, 1, 5),
+            (2, 2, 1),
+            (2, 3, 0),
+            (3, 1, 0),
+            (4, 0, 0),
+        ):
             self.assertIsNone(version.detect_bump(base, invalid))
 
 
@@ -117,18 +125,27 @@ class TitleClassificationTests(unittest.TestCase):
             "-leading dash title",
         ]
         for title in bad_titles:
-            with self.subTest(title=title):
-                with self.assertRaises(version.VersionError):
-                    version.classify_title(title)
+            with self.subTest(title=title), self.assertRaises(version.VersionError):
+                version.classify_title(title)
 
 
 class TomlAndLockParsingTests(unittest.TestCase):
     def test_parsers_agree_between_tomllib_and_fallback(self) -> None:
-        self.assertEqual(version.read_cargo_toml_package(SAMPLE_CARGO_TOML), ("tsindex", "2.0.0"))
-        self.assertEqual(version._parse_cargo_toml_fallback(SAMPLE_CARGO_TOML), ("tsindex", "2.0.0"))
+        manifest = SAMPLE_CARGO_TOML.replace("[package]", "[package] # local crate")
+        manifest = manifest.replace(
+            "[dependencies]", 'description = """\nname = "example"\n"""\n\n[dependencies]'
+        )
+        lock = SAMPLE_CARGO_LOCK.replace("[[package]]", "[[package]] # crate")
 
-        self.assertEqual(version.read_cargo_lock_version(SAMPLE_CARGO_LOCK, "tsindex"), "2.0.0")
-        self.assertEqual(version._parse_cargo_lock_fallback(SAMPLE_CARGO_LOCK, "tsindex"), "2.0.0")
+        self.assertEqual(version.read_cargo_toml_package(manifest), ("tsindex", "2.0.0"))
+        self.assertEqual(version.read_cargo_lock_version(lock, "tsindex"), "2.0.0")
+        with patch.object(version, "tomllib", None):
+            self.assertEqual(version.read_cargo_toml_package(manifest), ("tsindex", "2.0.0"))
+            self.assertEqual(version.read_cargo_lock_version(lock, "tsindex"), "2.0.0")
+            self.assertEqual(
+                version.update_cargo_toml_version(manifest, "2.0.1"),
+                manifest.replace('version = "2.0.0"', 'version = "2.0.1"', 1),
+            )
 
     def test_surgical_updates_preserve_other_packages_and_comments(self) -> None:
         updated_toml = version.update_cargo_toml_version(SAMPLE_CARGO_TOML, "2.1.0")
@@ -150,17 +167,67 @@ class CliWorkflowTests(unittest.TestCase):
         subprocess.run(
             ["git", "-C", str(tmp), "init", "-b", "main"], check=True, capture_output=True
         )
-        subprocess.run(["git", "-C", str(tmp), "config", "user.email", "test@example.com"], check=True)
-        subprocess.run(["git", "-C", str(tmp), "config", "user.name", "Test User"], check=True)
-        (tmp / "Cargo.toml").write_text(cargo_toml, encoding="utf-8")
-        (tmp / "Cargo.lock").write_text(cargo_lock, encoding="utf-8")
+        for key, value in (
+            ("user.email", "test@example.com"),
+            ("user.name", "Test User"),
+            ("core.autocrlf", "false"),
+        ):
+            subprocess.run(["git", "-C", str(tmp), "config", key, value], check=True)
+        (tmp / "Cargo.toml").write_bytes(cargo_toml.encode("utf-8"))
+        (tmp / "Cargo.lock").write_bytes(cargo_lock.encode("utf-8"))
         subprocess.run(["git", "-C", str(tmp), "add", "Cargo.toml", "Cargo.lock"], check=True)
+        # Fixture commits must work without a developer's signer or hooks.
         subprocess.run(
-            ["git", "-C", str(tmp), "commit", "-m", "chore: initial"],
+            [
+                "git",
+                "-C",
+                str(tmp),
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "chore: initial",
+            ],
             check=True,
             capture_output=True,
         )
         return tmp
+
+    def test_bump_preserves_crlf_and_comments(self) -> None:
+        manifest = SAMPLE_CARGO_TOML.replace("[package]", "[package] # local crate")
+        lock = SAMPLE_CARGO_LOCK.replace("[[package]]", "[[package]] # crate")
+        manifest = manifest.replace("\n", "\r\n")
+        lock = lock.replace("\n", "\r\n")
+        repo = self.make_repo(manifest, lock)
+
+        rc, _, err = run_cli(["bump", "patch", "--base", "main", "--repo-root", str(repo)])
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            (repo / "Cargo.toml").read_bytes(),
+            manifest.replace('version = "2.0.0"', 'version = "2.0.1"', 1).encode("utf-8"),
+        )
+        local_package = 'name = "tsindex"\r\nversion = "2.0.0"\r\ndependencies'
+        expected_lock = lock.replace(local_package, local_package.replace("2.0.0", "2.0.1"))
+        self.assertEqual(
+            (repo / "Cargo.lock").read_bytes(),
+            expected_lock.encode("utf-8"),
+        )
+
+    def test_bump_rejects_a_version_line_inside_a_multiline_value(self) -> None:
+        manifest = SAMPLE_CARGO_TOML.replace(
+            "[dependencies]", 'description = """\nversion = "2.0.0"\n"""\n\n[dependencies]'
+        )
+        repo = self.make_repo(manifest)
+
+        with patch.object(version, "tomllib", None):
+            rc, _, err = run_cli(["bump", "patch", "--base", "main", "--repo-root", str(repo)])
+
+        self.assertEqual(rc, 1)
+        self.assertIn("Ambiguous 'version' field", err)
+        self.assertEqual((repo / "Cargo.toml").read_bytes(), manifest.encode("utf-8"))
+        self.assertEqual((repo / "Cargo.lock").read_bytes(), SAMPLE_CARGO_LOCK.encode("utf-8"))
 
     def test_bump_is_idempotent_and_recomputes_from_base(self) -> None:
         repo = self.make_repo()

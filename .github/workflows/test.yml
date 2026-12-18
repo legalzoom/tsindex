@@ -2,8 +2,15 @@ name: Test
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
+
+concurrency:
+  # A title edit and a push can check the same PR. Let the latest run report
+  # the required checks, while each push to main gets its own run.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -84,14 +91,14 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 -m unittest discover -s tools -p 'test_*.py'
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            pr_title="$PR_TITLE"
-            if live_title="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .title 2>/dev/null)" && [ -n "$live_title" ]; then
-              pr_title="$live_title"
+            # Re-runs reuse their original event payload, which may have an old title.
+            if ! pr_title="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.title // empty')" || [ -z "$pr_title" ]; then
+              echo "::error::Could not read the current PR title. Re-run this check."
+              exit 1
             fi
             python3 tools/version.py check --base "$BASE_SHA" --title="$pr_title"
           else

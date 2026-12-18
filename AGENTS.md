@@ -5,7 +5,8 @@
 Every pull request must apply one Semantic Versioning bump to `[package].version`
 in `Cargo.toml` and keep the `tsindex` package version in `Cargo.lock`
 synchronized without upgrading unrelated dependencies. CI enforces this rule in
-`.github/workflows/test.yml` using `tools/version.py`.
+`.github/workflows/test.yml` using `tools/version.py`. Editing the PR title
+triggers a new check against the updated title.
 
 Choose the PR's Conventional Commit title and matching SemVer bump from the
 highest-impact change in the full diff against the PR base branch:

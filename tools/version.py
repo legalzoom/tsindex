@@ -21,8 +21,9 @@ import argparse
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Tuple
 
 try:
     import tomllib  # Python 3.11+
@@ -37,12 +38,11 @@ COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 TITLE_RE = re.compile(
     r"^(?P<type>[a-z]+)(?:\((?P<scope>[^()\r\n]+)\))?(?P<breaking>!)?:\s+(?P<subject>\S.*)$"
 )
-SECTION_RE = re.compile(r"^\s*(\[\[?[^\[\]]+\]?\]?)\s*(?:#.*)?$")
-QUOTED_KV_RE = re.compile(
-    r"""^\s*(?P<key>[A-Za-z0-9_-]+)\s*=\s*(?P<quote>["'])(?P<val>[^"']*)(?P=quote)\s*(?:#.*)?$"""
-)
-VERSION_LINE_RE = re.compile(
-    r"""^(?P<prefix>\s*version\s*=\s*(?P<quote>["']))(?P<val>[^"']+)(?P<suffix>(?P=quote)\s*(?:#.*)?\r?\n?)$"""
+TABLE_RE = re.compile(r"^[ \t]*(\[\[?[^\[\]\r\n]+\]?\])[ \t]*(?:#[^\r\n]*)?\r?$", re.MULTILINE)
+PACKAGE_FIELD_RE = re.compile(
+    r"""^[ \t]*(?P<key>name|version|source)[ \t]*=[ \t]*(?P<quote>["'])"""
+    r"""(?P<value>[^\r\n]*?)(?P=quote)[ \t]*(?:#[^\r\n]*)?\r?$""",
+    re.MULTILINE,
 )
 
 MINOR_TYPES = frozenset({"feat"})
@@ -92,7 +92,7 @@ def apply_bump(base: SemVer, bump: str) -> SemVer:
     raise VersionError(f"Unknown bump level {bump!r}; expected one of: {', '.join(BUMP_LEVELS)}.")
 
 
-def detect_bump(base: SemVer, head: SemVer) -> Optional[str]:
+def detect_bump(base: SemVer, head: SemVer) -> str | None:
     for level in BUMP_LEVELS:
         if head == apply_bump(base, level):
             return level
@@ -128,202 +128,110 @@ def classify_title(title: str) -> str:
     return "patch"
 
 
-def _parse_cargo_toml_fallback(content: str) -> Tuple[str, str]:
-    in_package = False
-    name: Optional[str] = None
-    version: Optional[str] = None
-    for line in content.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+def table_fields(content: str, table: str) -> Iterator[dict[str, list[re.Match[str]]]]:
+    """Find the fields needed to read or edit Cargo's package version lines."""
+    # Keep the value spans so editing can preserve all surrounding bytes.
+    headers = list(TABLE_RE.finditer(content))
+    for index, header in enumerate(headers):
+        if header[1] != table:
             continue
-        sec = SECTION_RE.match(line)
-        if sec:
-            in_package = sec.group(1) == "[package]"
-            continue
-        if not in_package:
-            continue
-        kv = QUOTED_KV_RE.match(line)
-        if kv:
-            key, val = kv.group("key"), kv.group("val")
-            if key == "name" and name is None:
-                name = val
-            elif key == "version" and version is None:
-                version = val
-    if not name or not version:
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(content)
+        fields = {}
+        for field in PACKAGE_FIELD_RE.finditer(content, header.end(), end):
+            fields.setdefault(field["key"], []).append(field)
+        yield fields
+
+
+def parse_toml(content: str, filename: str) -> dict:
+    try:
+        return tomllib.loads(content)
+    except ValueError as exc:
+        raise VersionError(f"Failed to parse {filename}: {exc}") from exc
+
+
+def read_cargo_toml_package(content: str) -> tuple[str, str]:
+    if tomllib is None:
+        fields = next(table_fields(content, "[package]"), {})
+        package = {key: matches[0]["value"] for key, matches in fields.items()}
+    else:
+        package = parse_toml(content, "Cargo.toml").get("package")
+        if not isinstance(package, dict):
+            raise VersionError("Cargo.toml is missing a [package] table.")
+
+    name = package.get("name")
+    version = package.get("version")
+    if not isinstance(name, str) or not isinstance(version, str):
         raise VersionError("Cargo.toml must define string [package].name and [package].version.")
     return name, version
 
 
-def read_cargo_toml_package(content: str) -> Tuple[str, str]:
-    if tomllib is not None:
-        try:
-            data = tomllib.loads(content)
-        except Exception as exc:  # pragma: no cover - surfaced with context
-            raise VersionError(f"Failed to parse Cargo.toml: {exc}") from exc
-        pkg = data.get("package")
-        if not isinstance(pkg, dict):
-            raise VersionError("Cargo.toml is missing a [package] table.")
-        name = pkg.get("name")
-        version = pkg.get("version")
-        if not isinstance(name, str) or not isinstance(version, str):
-            raise VersionError("Cargo.toml must define string [package].name and [package].version.")
-        return name, version
-    return _parse_cargo_toml_fallback(content)
-
-
-def _parse_cargo_lock_fallback(content: str, package_name: str) -> str:
-    blocks: list[dict[str, object]] = []
-    current: Optional[dict[str, object]] = None
-    for line in content.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped == "[[package]]":
-            current = {"has_source": False}
-            blocks.append(current)
-            continue
-        if stripped.startswith("["):
-            current = None
-            continue
-        if current is None:
-            continue
-        if re.match(r"^\s*source\s*=", line):
-            current["has_source"] = True
-            continue
-        kv = QUOTED_KV_RE.match(line)
-        if kv:
-            key, val = kv.group("key"), kv.group("val")
-            if key in ("name", "version"):
-                current[key] = val
-
+def local_lock_version_fields(content: str, package_name: str) -> list[re.Match[str]]:
+    # A registry dependency can share the local package's name. Only the local
+    # entry has no source, so updating it leaves that dependency pinned.
     matches = [
-        block
-        for block in blocks
-        if block.get("name") == package_name and not block.get("has_source")
+        fields
+        for fields in table_fields(content, "[[package]]")
+        if "source" not in fields
+        and "name" in fields
+        and fields["name"][-1]["value"] == package_name
     ]
-    if len(matches) != 1 or not isinstance(matches[0].get("version"), str):
+    if len(matches) != 1 or "version" not in matches[0]:
         raise VersionError(
-            f"Expected exactly one local [[package]] entry for {package_name!r} in Cargo.lock, "
-            f"found {len(matches)}."
+            f"Expected a version in one local Cargo.lock entry for {package_name!r}, "
+            f"found {len(matches)} matching entries."
         )
-    return str(matches[0]["version"])
+    return matches[0]["version"]
 
 
 def read_cargo_lock_version(content: str, package_name: str) -> str:
-    if tomllib is not None:
-        try:
-            data = tomllib.loads(content)
-        except Exception as exc:  # pragma: no cover - surfaced with context
-            raise VersionError(f"Failed to parse Cargo.lock: {exc}") from exc
-        packages = data.get("package", [])
-        if not isinstance(packages, list):
-            raise VersionError("Cargo.lock is missing [[package]] entries.")
-        matches = [
-            pkg
-            for pkg in packages
-            if isinstance(pkg, dict)
-            and pkg.get("name") == package_name
-            and "source" not in pkg
-        ]
-        if len(matches) != 1 or not isinstance(matches[0].get("version"), str):
-            raise VersionError(
-                f"Expected exactly one local [[package]] entry for {package_name!r} in Cargo.lock, "
-                f"found {len(matches)}."
-            )
-        return matches[0]["version"]
-    return _parse_cargo_lock_fallback(content, package_name)
+    if tomllib is None:
+        return local_lock_version_fields(content, package_name)[-1]["value"]
+
+    packages = parse_toml(content, "Cargo.lock").get("package", [])
+    if not isinstance(packages, list):
+        raise VersionError("Cargo.lock is missing [[package]] entries.")
+    matches = [
+        package
+        for package in packages
+        if isinstance(package, dict)
+        and package.get("name") == package_name
+        and "source" not in package
+    ]
+    if len(matches) != 1 or not isinstance(matches[0].get("version"), str):
+        raise VersionError(
+            f"Expected a version in one local Cargo.lock entry for {package_name!r}, "
+            f"found {len(matches)} matching entries."
+        )
+    return matches[0]["version"]
+
+
+def replace_version(content: str, fields: list[re.Match[str]], new_version: str) -> str:
+    # A multiline value could contain a version-like line. Require one match
+    # before writing so the fallback reader cannot validate its own wrong edit.
+    if len(fields) != 1:
+        raise VersionError("Ambiguous 'version' field while locating the package version.")
+    start, end = fields[0].span("value")
+    return content[:start] + new_version + content[end:]
 
 
 def update_cargo_toml_version(content: str, new_version: str) -> str:
     parse_semver(new_version)
-    lines = content.splitlines(keepends=True)
-    in_package = False
-    replaced = 0
-    out: list[str] = []
-    for line in lines:
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#"):
-            sec = SECTION_RE.match(line)
-            if sec:
-                in_package = sec.group(1) == "[package]"
-                out.append(line)
-                continue
-        if in_package:
-            match = VERSION_LINE_RE.match(line)
-            if match:
-                out.append(f"{match.group('prefix')}{new_version}{match.group('suffix')}")
-                replaced += 1
-                continue
-        out.append(line)
-
-    if replaced != 1:
-        raise VersionError(
-            f"Expected exactly one version line in [package] of Cargo.toml, found {replaced}."
-        )
-    updated = "".join(out)
-    _, verified = read_cargo_toml_package(updated)
-    if verified != new_version:
-        raise VersionError(
-            f"Internal verification failed: Cargo.toml parsed as {verified!r}, expected {new_version!r}."
-        )
+    fields = next(table_fields(content, "[package]"), {})
+    if "version" not in fields:
+        raise VersionError("Expected a version line in [package] of Cargo.toml.")
+    updated = replace_version(content, fields["version"], new_version)
+    if read_cargo_toml_package(updated)[1] != new_version:
+        raise VersionError("Could not update [package].version in Cargo.toml.")
     return updated
 
 
 def update_cargo_lock_version(content: str, package_name: str, new_version: str) -> str:
     parse_semver(new_version)
-    lines = content.splitlines(keepends=True)
-
-    block_starts = [i for i, line in enumerate(lines) if line.strip() == "[[package]]"]
-    if not block_starts:
-        raise VersionError("Cargo.lock has no [[package]] entries.")
-
-    ranges = []
-    for idx, start in enumerate(block_starts):
-        end = block_starts[idx + 1] if idx + 1 < len(block_starts) else len(lines)
-        for j in range(start + 1, end):
-            s = lines[j].strip()
-            if s.startswith("[") and s != "[[package]]":
-                end = j
-                break
-        ranges.append((start, end))
-
-    target_ranges = []
-    for start, end in ranges:
-        block_name: Optional[str] = None
-        has_source = False
-        for line in lines[start + 1 : end]:
-            if re.match(r"^\s*source\s*=", line):
-                has_source = True
-            kv = QUOTED_KV_RE.match(line)
-            if kv and kv.group("key") == "name":
-                block_name = kv.group("val")
-        if block_name == package_name and not has_source:
-            target_ranges.append((start, end))
-
-    if len(target_ranges) != 1:
+    fields = local_lock_version_fields(content, package_name)
+    updated = replace_version(content, fields, new_version)
+    if read_cargo_lock_version(updated, package_name) != new_version:
         raise VersionError(
-            f"Expected exactly one local [[package]] entry for {package_name!r} in Cargo.lock, "
-            f"found {len(target_ranges)}."
-        )
-
-    start, end = target_ranges[0]
-    replaced = 0
-    for j in range(start + 1, end):
-        match = VERSION_LINE_RE.match(lines[j])
-        if match:
-            lines[j] = f"{match.group('prefix')}{new_version}{match.group('suffix')}"
-            replaced += 1
-
-    if replaced != 1:
-        raise VersionError(
-            f"Expected exactly one version line for {package_name!r} in Cargo.lock, found {replaced}."
-        )
-
-    updated = "".join(lines)
-    verified = read_cargo_lock_version(updated, package_name)
-    if verified != new_version:
-        raise VersionError(
-            f"Internal verification failed: Cargo.lock parsed as {verified!r}, expected {new_version!r}."
+            f"Could not update the local version for {package_name!r} in Cargo.lock."
         )
     return updated
 
@@ -384,8 +292,9 @@ def cmd_bump(args: argparse.Namespace) -> int:
     base_version = parse_semver(base_version_str)
     target_version = format_semver(apply_bump(base_version, bump))
 
-    toml_content = cargo_toml_path.read_text(encoding="utf-8")
-    lock_content = cargo_lock_path.read_text(encoding="utf-8")
+    # Read bytes so Python doesn't normalize CRLF before the targeted edits.
+    toml_content = cargo_toml_path.read_bytes().decode("utf-8")
+    lock_content = cargo_lock_path.read_bytes().decode("utf-8")
     head_pkg_name, head_version_str = read_cargo_toml_package(toml_content)
     if head_pkg_name != base_pkg_name:
         raise VersionError(
@@ -410,8 +319,8 @@ def cmd_bump(args: argparse.Namespace) -> int:
         )
         return 0
 
-    cargo_toml_path.write_text(updated_toml, encoding="utf-8")
-    cargo_lock_path.write_text(updated_lock, encoding="utf-8")
+    cargo_toml_path.write_bytes(updated_toml.encode("utf-8"))
+    cargo_lock_path.write_bytes(updated_lock.encode("utf-8"))
     print(
         f"Updated {head_pkg_name}: {base_version_str} -> {target_version} "
         f"({bump} from {base_ref}) in Cargo.toml and Cargo.lock"
@@ -449,11 +358,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     )
     base_version = parse_semver(base_version_str)
     if base_pkg_name != pkg_name:
-        raise VersionError(
-            f"Package name changed from {base_pkg_name!r} to {pkg_name!r}."
-        )
+        raise VersionError(f"Package name changed from {base_pkg_name!r} to {pkg_name!r}.")
 
-    expected_bump: Optional[str] = None
+    expected_bump: str | None = None
     if args.title is not None:
         expected_bump = classify_title(args.title)
     elif args.bump is not None:
@@ -474,9 +381,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             if args.title is not None:
                 lines.append(f"  PR title: {args.title}")
             lines.append("Fix:")
-            lines.append(
-                f"  python3 tools/version.py bump {expected_bump} --base {base_hint}"
-            )
+            lines.append(f"  python3 tools/version.py bump {expected_bump} --base {base_hint}")
             raise VersionError("\n".join(lines))
         print(
             f"OK: {pkg_name} {base_version_str} -> {head_version_str} "
@@ -487,8 +392,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     actual_bump = detect_bump(base_version, head_version)
     if actual_bump is None:
         valid_targets = ", ".join(
-            f"{level}={format_semver(apply_bump(base_version, level))}"
-            for level in BUMP_LEVELS
+            f"{level}={format_semver(apply_bump(base_version, level))}" for level in BUMP_LEVELS
         )
         raise VersionError(
             f"Version check failed for {pkg_name}:\n"
@@ -583,7 +487,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -592,13 +496,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             parser.error(
                 "`bump` requires either a positional level (patch|minor|major) or `--title`, not both."
             )
-    elif args.command == "check":
-        if args.sync_only and (
-            args.base is not None or args.title is not None or args.bump is not None
-        ):
-            parser.error(
-                "`--sync-only` cannot be combined with `--base`, `--title`, or `--bump`."
-            )
+    elif (
+        args.command == "check"
+        and args.sync_only
+        and (args.base is not None or args.title is not None or args.bump is not None)
+    ):
+        parser.error("`--sync-only` cannot be combined with `--base`, `--title`, or `--bump`.")
 
     try:
         return args.func(args)

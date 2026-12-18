@@ -599,7 +599,10 @@ fn dart_references_filter_declarations_comments_strings_and_tests() -> Result<()
                 "lib/orders.dart",
                 r#"typedef OrderId = String;
 
+const int top = 1;
+
 class Order {
+  static final x = 4;
   Order(this.id);
   factory Order.fromJson(Map<String, dynamic> json) =>
       Order(json['id'] as String);
@@ -608,6 +611,7 @@ class Order {
 
 // commentOnly should not appear in references.
 String formatOrder(OrderId orderId) {
+  final localA = 1, localB = 2;
   final literal = 'literalOnly';
   final created = Order.fromJson({'id': orderId});
   return '$literal:$orderId:${created.id}';
@@ -637,6 +641,39 @@ void testOrders() {
     from_json_all.scope = Some("lib/orders.dart".to_string());
     let from_json_all = runtime.find_references(from_json_all)?;
     assert_eq!(from_json_all.total, 2);
+
+    // Value bindings (top-level const/final, static final fields, and all
+    // local bindings in a comma-separated declaration) stay visible by default
+    // in both row and count results, while class declarations stay filtered.
+    for binding in ["top", "x", "localA", "localB"] {
+        let mut args = refs_args(binding, false);
+        args.scope = Some("lib/orders.dart".to_string());
+        let rows = runtime.find_references(args.clone())?;
+        assert_eq!(rows.total, 1, "{binding}: {rows:?}");
+        assert_ne!(rows.refs[0].context, "declaration", "{binding}");
+        let counts = runtime.find_reference_counts(args)?;
+        assert_eq!(counts.total, 1, "{binding}: {counts:?}");
+    }
+    let multi_counts =
+        runtime.find_reference_counts(serde_json::from_value(serde_json::json!({
+            "names": ["top", "x", "localA", "localB"],
+            "scope": "lib/orders.dart",
+            "include_declarations": false
+        }))?)?;
+    assert_eq!(multi_counts.total, 4, "{multi_counts:?}");
+    let order_default =
+        runtime.find_reference_counts(serde_json::from_value(serde_json::json!({
+            "name": "Order",
+            "scope": "lib/orders.dart",
+            "include_declarations": false
+        }))?)?;
+    let order_with_decls =
+        runtime.find_reference_counts(serde_json::from_value(serde_json::json!({
+            "name": "Order",
+            "scope": "lib/orders.dart",
+            "include_declarations": true
+        }))?)?;
+    assert_eq!(order_with_decls.total, order_default.total + 2);
 
     // Comments and plain string literals do not produce references.
     for absent in ["commentOnly", "literalOnly", "$orderId"] {
@@ -691,6 +728,27 @@ class Positional([final int size = 1]);
 class Point(final int x, int offset, {required var int _y}) {
   final int total = x + offset;
   this : assert(x >= 0) {}
+}
+
+class User(final int id) {
+  final int before = id;
+  /// Validates the user identifier.
+  this : assert(id > 0) {
+    int normalize(int v) => v.abs();
+    print(normalize(id));
+  }
+  final int after = id;
+}
+
+class NamedBody.fromId(final int id) {
+  this : assert(id > 0) {
+    int clampId(int v) => v;
+    print(clampId(id));
+  }
+}
+
+class Checked(final int id) {
+  this : assert(id > 0);
 }
 
 class DocumentedField(
@@ -753,6 +811,7 @@ class Concrete implements Redirecting {
         ),
         ("data", "variable", Some("OptionalValue.data")),
         ("item", "variable", Some("NamedValue.item")),
+        ("Positional", "method", Some("Positional.Positional")),
         ("size", "variable", Some("Positional.size")),
         ("log", "method", Some("Logger.log")),
         ("ping", "method", Some("Logger.ping")),
@@ -761,6 +820,14 @@ class Concrete implements Redirecting {
         ("Point", "method", Some("Point.Point")),
         ("x", "variable", Some("Point.x")),
         ("_y", "variable", Some("Point._y")),
+        ("total", "variable", Some("Point.total")),
+        ("User", "method", Some("User.User")),
+        ("before", "variable", Some("User.before")),
+        ("after", "variable", Some("User.after")),
+        ("normalize", "function", Some("User.User.normalize")),
+        ("fromId", "method", Some("NamedBody.fromId")),
+        ("clampId", "function", Some("NamedBody.fromId.clampId")),
+        ("Checked", "method", Some("Checked.Checked")),
         ("flag", "variable", Some("Named.flag")),
         ("code", "variable", Some("Explicit.code")),
         ("Explicit", "method", Some("Explicit.Explicit")),
@@ -787,7 +854,7 @@ class Concrete implements Redirecting {
         let selector = match (name, kind) {
             ("_", "method") => Some("_"),
             ("Explicit", "method") => Some("new"),
-            ("Score" | "Point", "method") => Some("("),
+            ("Score" | "Positional", "method") => Some("("),
             _ => None,
         };
         if let Some(selector) = selector {
@@ -797,6 +864,131 @@ class Concrete implements Redirecting {
             assert_eq!(&line[range.start.1..range.end.1], selector);
         }
     }
+
+    // Header fields remain direct type members even when a primary constructor
+    // has a separate `this` body.
+    let mut id_args = symbol_args("id");
+    id_args.kind = Some("variable".into());
+    let id_symbols = runtime.get_symbol(id_args)?;
+    let mut id_qualifiers: Vec<_> = id_symbols
+        .matches
+        .iter()
+        .map(|symbol| symbol.qualified.as_deref().unwrap())
+        .collect();
+    id_qualifiers.sort_unstable();
+    assert_eq!(id_qualifiers, ["Checked.id", "NamedBody.id", "User.id"]);
+
+    // Primary constructors with a `this` body return that member for body
+    // lookup, containment, and outline nesting without spanning sibling fields.
+    let mut user_ctor_args = symbol_args("User");
+    user_ctor_args.kind = Some("method".into());
+    user_ctor_args.include_body = true;
+    let user_ctor = runtime.get_symbol(user_ctor_args)?;
+    assert_eq!(user_ctor.total, 1);
+    assert_eq!(
+        user_ctor.matches[0].docstring.as_deref(),
+        Some("Validates the user identifier.")
+    );
+    let user_body = user_ctor.matches[0].body.as_deref().unwrap_or_default();
+    assert!(user_body.contains("this : assert(id > 0) {"), "{user_body}");
+    assert!(user_body.contains("print(normalize(id));"), "{user_body}");
+    assert!(!user_body.contains("class User"), "{user_body}");
+    assert!(!user_body.contains("before"), "{user_body}");
+    assert!(!user_body.contains("after"), "{user_body}");
+
+    let mut checked_ctor_args = symbol_args("Checked");
+    checked_ctor_args.kind = Some("method".into());
+    checked_ctor_args.include_body = true;
+    let checked_ctor = runtime.get_symbol(checked_ctor_args)?;
+    assert_eq!(
+        checked_ctor.matches[0].body.as_deref().map(str::trim),
+        Some("this : assert(id > 0);")
+    );
+
+    let print_row = source
+        .lines()
+        .position(|line| line.contains("print(normalize(id));"))
+        .unwrap()
+        + 1;
+    let enclosing = runtime.enclosing_symbol(serde_json::from_value(serde_json::json!({
+        "file": "lib/constructors.dart",
+        "row": print_row,
+        "depth": 2
+    }))?)?;
+    let chain: Vec<(&str, &str)> = enclosing
+        .matches
+        .iter()
+        .map(|m| (m.kind.as_str(), m.name.as_str()))
+        .collect();
+    assert_eq!(chain, vec![("class", "User"), ("method", "User")]);
+
+    let named_print_row = source
+        .lines()
+        .position(|line| line.contains("print(clampId(id));"))
+        .unwrap()
+        + 1;
+    let named_enclosing = runtime.enclosing_symbol(serde_json::from_value(serde_json::json!({
+        "file": "lib/constructors.dart",
+        "row": named_print_row,
+        "depth": 2
+    }))?)?;
+    let named_chain: Vec<(&str, &str)> = named_enclosing
+        .matches
+        .iter()
+        .map(|m| (m.kind.as_str(), m.name.as_str()))
+        .collect();
+    assert_eq!(
+        named_chain,
+        vec![("class", "NamedBody"), ("method", "fromId")]
+    );
+
+    let outline = runtime.list_file_outline(serde_json::from_value(serde_json::json!({
+        "file": "lib/constructors.dart",
+        "depth": 3
+    }))?)?;
+    let user_outline = outline
+        .symbols
+        .iter()
+        .find(|s| s.kind == "class" && s.name == "User")
+        .expect("User in outline");
+    let user_children: Vec<(&str, &str)> = user_outline
+        .children
+        .iter()
+        .map(|c| (c.kind.as_str(), c.name.as_str()))
+        .collect();
+    assert_eq!(
+        user_children,
+        vec![
+            ("variable", "id"),
+            ("variable", "before"),
+            ("method", "User"),
+            ("variable", "after"),
+        ]
+    );
+    let normalize_row = source
+        .lines()
+        .position(|line| line.contains("int normalize(int v) => v.abs();"))
+        .unwrap()
+        + 1;
+    let normalize_enclosing =
+        runtime.enclosing_symbol(serde_json::from_value(serde_json::json!({
+            "file": "lib/constructors.dart",
+            "row": normalize_row,
+            "depth": 3
+        }))?)?;
+    let normalize_chain: Vec<(&str, &str)> = normalize_enclosing
+        .matches
+        .iter()
+        .map(|m| (m.kind.as_str(), m.name.as_str()))
+        .collect();
+    assert_eq!(
+        normalize_chain,
+        vec![
+            ("class", "User"),
+            ("method", "User"),
+            ("function", "normalize"),
+        ]
+    );
 
     let mut named = symbol_args("named");
     named.kind = Some("method".into());
@@ -855,6 +1047,14 @@ class Concrete implements Redirecting {
 fn dart_multi_binding_edits_leave_all_bindings_intact() -> Result<()> {
     let source = r#"const int a = 1, b = 2;
 
+final first = () {
+  int helperA() => 1;
+  return helperA();
+}, second = () {
+  int helperB() => 2;
+  return helperB();
+};
+
 abstract class Pair {
   int left = 3, right = 4;
   static final int one = 1, two = 2;
@@ -868,8 +1068,100 @@ class Header(
 "#;
     let (dir, runtime) = fixture(&["dart"], &[("pair.dart", source)])?;
     let path = dir.path().join("pair.dart");
+
+    // Nested symbols inside comma-separated initializers belong to their own
+    // binding rather than the last sibling.
+    let helper_a = runtime.get_symbol(symbol_args("helperA"))?;
+    assert_eq!(helper_a.total, 1);
+    assert_eq!(
+        helper_a.matches[0].qualified.as_deref(),
+        Some("first.helperA")
+    );
+
+    let helper_b = runtime.get_symbol(symbol_args("helperB"))?;
+    assert_eq!(helper_b.total, 1);
+    assert_eq!(
+        helper_b.matches[0].qualified.as_deref(),
+        Some("second.helperB")
+    );
+
+    let outline = runtime.list_file_outline(serde_json::from_value(serde_json::json!({
+        "file": "pair.dart",
+        "depth": 3
+    }))?)?;
+    let first_outline = outline
+        .symbols
+        .iter()
+        .find(|s| s.name == "first")
+        .expect("first in outline");
+    let second_outline = outline
+        .symbols
+        .iter()
+        .find(|s| s.name == "second")
+        .expect("second in outline");
+    assert_eq!(
+        first_outline
+            .children
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["helperA"]
+    );
+    assert_eq!(
+        second_outline
+            .children
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["helperB"]
+    );
+
+    // Enclosing lookup at a column on `right` resolves Pair -> right, not left -> right.
+    let pair_line_idx = source
+        .lines()
+        .position(|line| line.contains("int left = 3, right = 4;"))
+        .unwrap();
+    let pair_line = source.lines().nth(pair_line_idx).unwrap();
+    let right_col = pair_line.find("right").unwrap();
+    let enclosing_right = runtime.enclosing_symbol(serde_json::from_value(serde_json::json!({
+        "file": "pair.dart",
+        "row": pair_line_idx + 1,
+        "col": right_col,
+        "depth": 2
+    }))?)?;
+    assert_eq!(
+        enclosing_right
+            .matches
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Pair", "right"]
+    );
+
+    let return_a_row = source
+        .lines()
+        .position(|line| line.contains("return helperA();"))
+        .unwrap()
+        + 1;
+    let enclosing_a = runtime.enclosing_symbol(serde_json::from_value(serde_json::json!({
+        "file": "pair.dart",
+        "row": return_a_row,
+        "depth": 2
+    }))?)?;
+    assert_eq!(
+        enclosing_a
+            .matches
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["first"]
+    );
+
+    // Shared-declaration guard still rejects direct edits to any sibling binding.
     for (name, qualified) in [
         ("a", "a"),
+        ("first", "first"),
+        ("second", "second"),
         ("left", "Pair.left"),
         ("one", "Pair.one"),
         ("p", "Pair.p"),
@@ -888,6 +1180,24 @@ class Header(
         );
         assert_eq!(fs::read_to_string(&path)?, source);
     }
+
+    // replace_symbol rejects the wrong owner (`second.helperA`) and edits `first.helperA`.
+    let wrong_owner = runtime.replace_symbol(serde_json::from_value(serde_json::json!({
+        "file": "pair.dart",
+        "name": "helperA",
+        "qualified": "second.helperA",
+        "new_body": "  int helperA() => 99;"
+    }))?);
+    assert!(wrong_owner.is_err());
+    assert_eq!(fs::read_to_string(&path)?, source);
+
+    runtime.replace_symbol(serde_json::from_value(serde_json::json!({
+        "file": "pair.dart",
+        "name": "helperA",
+        "qualified": "first.helperA",
+        "new_body": "  int helperA() => 10;"
+    }))?)?;
+
     runtime.replace_symbol(serde_json::from_value(serde_json::json!({
         "file": "pair.dart",
         "kind": "variable",
@@ -905,6 +1215,7 @@ class Header(
     assert_eq!(
         fs::read_to_string(path)?,
         source
+            .replace("int helperA() => 1;", "int helperA() => 10;")
             .replace("alone = 5", "alone = 6")
             .replace("final int alone", "final num alone")
     );

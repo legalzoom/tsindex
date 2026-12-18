@@ -21,7 +21,8 @@ use crate::config::{RepoConfig, ServerConfig, TsIndexConfig};
 use crate::detect::detect_languages;
 use crate::ignore_inputs::{IgnoreInputs, existing_parent as existing_watch_parent};
 use crate::lang::{
-    LanguageSpec, dart_constructor, dart_type_name, detect_language_from_file, lookup_language,
+    LanguageSpec, dart_constructor, dart_type_name, dart_variable_binding,
+    detect_language_from_file, lookup_language,
 };
 use crate::model::{
     Diagnostic, EnclosingHit, EnclosingSymbolResponse, FileOutlineResponse, FileRefCount,
@@ -1696,27 +1697,10 @@ impl Runtime {
             ));
         }
         let (target, _) = matches.remove(0);
-        // Dart indexes each binding of a comma-separated declaration, with
-        // the full statement as its retrieval range. Editing one such symbol
-        // as a whole statement could silently remove the sibling bindings.
-        if spec.id == "dart"
-            && target.kind == "variable"
-            && parsed.symbols.iter().any(|other| {
-                other.kind == "variable"
-                    && other.name != target.name
-                    && (
-                        other.start_row,
-                        other.start_col,
-                        other.end_row,
-                        other.end_col,
-                    ) == (
-                        target.start_row,
-                        target.start_col,
-                        target.end_row,
-                        target.end_col,
-                    )
-            })
-        {
+        // Dart indexes each binding of a comma-separated declaration under its
+        // own span for containment and navigation. Refusing whole-line edits
+        // here prevents replacing one binding from corrupting sibling bindings.
+        if target.shares_declaration {
             return Err(anyhow!(
                 "Dart variable `{}` shares its declaration with other variables; edit the declaration as a whole",
                 target.name
@@ -3334,6 +3318,7 @@ struct ExtractedSymbol {
     end_col: usize,
     signature: Option<String>,
     docstring: Option<String>,
+    shares_declaration: bool,
 }
 
 struct StaleSymbolLocator<'a> {
@@ -4641,6 +4626,7 @@ fn extract_symbols(
                 end_col: node.end_position().column,
                 signature: Some(text),
                 docstring: None,
+                shares_declaration: false,
             });
             continue;
         }
@@ -4648,25 +4634,44 @@ fn extract_symbols(
         let Some(node) = def_node else {
             continue;
         };
-        let (name_node, range_node, kind) = if let Some(signature) = constructor {
-            let Some((name, range)) = dart_constructor(signature, node) else {
-                continue;
-            };
-            (name, range, "method")
-        } else {
-            let (Some(name), Some(kind)) = (name_node, name_capture.as_deref()) else {
-                continue;
-            };
-            let name = if name.kind() == "extension_type_name" {
-                let Some(name) = dart_type_name(name) else {
+        let (name_node, range_node, sig_node, doc_node, kind, shares_declaration) =
+            if let Some(signature) = constructor {
+                let Some((name, range)) = dart_constructor(signature, node) else {
                     continue;
                 };
-                name
+                let member = if matches!(range.kind(), "method_declaration" | "member_declaration")
+                {
+                    range
+                } else {
+                    node
+                };
+                (name, range, member, member, "method", false)
             } else {
-                name
+                let (Some(name), Some(kind)) = (name_node, name_capture.as_deref()) else {
+                    continue;
+                };
+                let kind = kind.trim_end_matches(".name");
+                let name = if name.kind() == "extension_type_name" {
+                    let Some(name) = dart_type_name(name) else {
+                        continue;
+                    };
+                    name
+                } else {
+                    name
+                };
+                if spec.id == "dart" && kind == "variable" {
+                    let (range, shared) = dart_variable_binding(name, node);
+                    let sig = if shared { range } else { node };
+                    let doc = if shared && range.start_position().row != node.start_position().row {
+                        range
+                    } else {
+                        node
+                    };
+                    (name, range, sig, doc, kind, shared)
+                } else {
+                    (name, node, node, node, kind, false)
+                }
             };
-            (name, node, kind.trim_end_matches(".name"))
-        };
         let name = name_node.utf8_text(source).unwrap_or_default().to_string();
         // Value bindings keep their defining occurrence in find_references:
         // a JSON/YAML key, a Make target, or a variable assignment *is* the
@@ -4703,11 +4708,11 @@ fn extract_symbols(
             start = sibling.start_position();
             previous = sibling.prev_named_sibling();
         }
-        let signature = first_line(node, source);
+        let signature = first_line(sig_node, source);
         // Leading-comment docstrings are scanned from the first line the
         // symbol owns (decorators/attributes included), so a `///` block above
         // a `#[derive]` still attaches to the struct below it.
-        let docstring = extract_docstring(spec, node, start.row, source, &lines);
+        let docstring = extract_docstring(spec, doc_node, start.row, source, &lines);
         symbols.push(ExtractedSymbol {
             kind: kind.to_string(),
             name,
@@ -4717,6 +4722,7 @@ fn extract_symbols(
             end_col: range_node.end_position().column,
             signature,
             docstring,
+            shares_declaration,
         });
     }
     Ok((symbols, name_spans))
@@ -4806,6 +4812,14 @@ fn classify_reference(node: Node<'_>) -> &'static str {
         && parent
             .child_by_field_name("name")
             .is_some_and(|name| name.id() == node.id())
+        // Dart value bindings (`const`/`final` top-level or `static final`
+        // fields, and the first local in `final a = 1, b = 2;`) carry a `name`
+        // field on `*_declaration` nodes; keep them visible by default like
+        // other value bindings.
+        && !matches!(
+            parent.kind(),
+            "static_final_declaration" | "initialized_variable_declaration"
+        )
         && matches!(
             parent.kind(),
             kind if kind.contains("declaration")
@@ -8858,6 +8872,7 @@ def d():\n    \"\"\"Doc.\"\"\"\n    return 1\n\ndef r():\n    r\"\"\"Raw doc.\"\
                 end_col: range.3,
                 signature: None,
                 docstring: None,
+                shares_declaration: false,
             }
         }
         // Start-sorted, properly nested: imports, two classes with methods,

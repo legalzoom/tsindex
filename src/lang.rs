@@ -277,7 +277,9 @@ fn dart_shebang(line: &[u8]) -> bool {
                 {
                     return is_dart(command);
                 }
-                if word.starts_with(b"--unset=")
+                if word.starts_with(b"-u")
+                    || word.starts_with(b"-C")
+                    || word.starts_with(b"--unset=")
                     || word.starts_with(b"--chdir=")
                     || word.starts_with(b"--argv0=")
                     || (!word.starts_with(b"-") && word.contains(&b'='))
@@ -315,6 +317,68 @@ pub(crate) fn dart_type_name(node: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .find(|child| child.kind() == "identifier")
+}
+
+pub(crate) fn dart_variable_binding<'tree>(
+    name_node: Node<'tree>,
+    declaration: Node<'tree>,
+) -> (Node<'tree>, bool) {
+    let Some(parent) = name_node.parent() else {
+        return (declaration, false);
+    };
+    let (binding, list, item_kind) = match parent.kind() {
+        "static_final_declaration" => (parent, parent.parent(), "static_final_declaration"),
+        "initialized_identifier" => (parent, parent.parent(), "initialized_identifier"),
+        "identifier_list" => (name_node, Some(parent), "identifier"),
+        _ => return (declaration, false),
+    };
+    let Some(list) = list else {
+        return (declaration, false);
+    };
+    let mut cursor = list.walk();
+    let shared = list
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == item_kind)
+        .nth(1)
+        .is_some();
+    if shared {
+        (binding, true)
+    } else {
+        (declaration, false)
+    }
+}
+
+fn dart_primary_constructor_body<'tree>(owner: Node<'tree>) -> Option<Node<'tree>> {
+    let body = owner.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    for member in body.named_children(&mut cursor) {
+        if member.kind() != "member_declaration" {
+            continue;
+        }
+        let mut member_cursor = member.walk();
+        for child in member.named_children(&mut member_cursor) {
+            if child.kind() == "method_declaration"
+                && let Some(signature) = child.child_by_field_name("signature")
+            {
+                let mut sig_cursor = signature.walk();
+                if signature
+                    .named_children(&mut sig_cursor)
+                    .any(|node| node.kind() == "primary_constructor_body_signature")
+                {
+                    return Some(child);
+                }
+            } else if child.kind() == "declaration" {
+                let mut decl_cursor = child.walk();
+                if child
+                    .named_children(&mut decl_cursor)
+                    .any(|node| node.kind() == "primary_constructor_body_signature")
+                {
+                    return Some(member);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn dart_constructor<'tree>(
@@ -367,13 +431,17 @@ pub(crate) fn dart_constructor<'tree>(
         node => node?,
     };
     let range = if in_header {
-        // A header constructor shares its header with the type and its
-        // declaring parameters. Keep the navigation position on its selector
-        // (or opening parenthesis) so induced fields remain type members.
-        let parameters = signature
-            .child_by_field_name("parameters")
-            .unwrap_or(signature);
-        suffix.or_else(|| parameters.child(0))?
+        if let Some(body) = dart_primary_constructor_body(owner) {
+            body
+        } else {
+            // A header constructor shares its header with the type and its
+            // declaring parameters. Keep the navigation position on its selector
+            // (or opening parenthesis) so induced fields remain type members.
+            let parameters = signature
+                .child_by_field_name("parameters")
+                .unwrap_or(signature);
+            suffix.or_else(|| parameters.child(0))?
+        }
     } else {
         declaration
     };
@@ -1096,6 +1164,16 @@ mod dart_smoke {
             ("#!/usr/bin/env -Sdart", Some("dart")),
             ("#!/usr/bin/env --split-string=dart", Some("dart")),
             ("#!/usr/bin/env -S -u dart python", Some("python")),
+            ("#!/usr/bin/env -S -udart python3", Some("python")),
+            (
+                "#!/usr/bin/env -S -C ./packages/dart python3",
+                Some("python"),
+            ),
+            (
+                "#!/usr/bin/env -S -C./packages/dart python3",
+                Some("python"),
+            ),
+            ("#!/usr/bin/env -S -C./packages/python dart", Some("dart")),
             ("#!/usr/bin/env -S MODE=dart dartboard", None),
             ("#!/bin/sh /dart-task", Some("bash")),
             ("#!/usr/bin/env dartboard", None),

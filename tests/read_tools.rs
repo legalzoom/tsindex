@@ -530,3 +530,271 @@ fn outline_body_inline_survives_missing_source() -> Result<()> {
     );
     Ok(())
 }
+
+// ---- Outline depth 3+ -------------------------------------------------------
+
+const DEEP_PYTHON_FIXTURE: &str = "\
+class Outer:
+    \"\"\"Outer doc.\"\"\"
+
+    class Inner:
+        \"\"\"Inner doc.\"\"\"
+
+        def method(self):
+            \"\"\"Method doc.\"\"\"
+
+            def helper():
+                \"\"\"Helper doc.\"\"\"
+                return 42
+
+            return helper()
+
+    def sibling(self):
+        return 1
+
+
+class Second:
+    \"\"\"Second doc.\"\"\"
+
+    def run(self):
+        \"\"\"Run doc.\"\"\"
+
+        def step():
+            \"\"\"Step doc.\"\"\"
+            return 7
+
+        return step()
+";
+
+#[test]
+fn outline_preserves_depth_3_and_4_nesting() -> Result<()> {
+    let (_dir, runtime) =
+        python_fixture(&[("deep.py", DEEP_PYTHON_FIXTURE)], ServerConfig::default())?;
+
+    let outline_at = |depth, include_signatures, include_docstrings| -> Result<_> {
+        let mut args = outline_args("deep.py", None, None);
+        args.depth = depth;
+        args.include_signatures = include_signatures;
+        args.include_docstrings = include_docstrings;
+        runtime.list_file_outline(args)
+    };
+
+    // depth 1: roots only
+    let d1 = outline_at(1, true, true)?;
+    assert_eq!(
+        d1.symbols
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Outer", "Second"]
+    );
+    assert!(d1.symbols.iter().all(|s| s.children.is_empty()));
+
+    // depth 2: roots + direct children only
+    let d2 = outline_at(2, true, true)?;
+    assert_eq!(
+        d2.symbols[0]
+            .children
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Inner", "sibling"]
+    );
+    assert!(d2.symbols[0].children.iter().all(|s| s.children.is_empty()));
+    assert_eq!(d2.symbols[1].children.len(), 1);
+    assert_eq!(d2.symbols[1].children[0].name, "run");
+    assert!(d2.symbols[1].children[0].children.is_empty());
+
+    // depth 3: grandchildren appear, great-grandchildren remain pruned
+    let d3 = outline_at(3, true, true)?;
+    let inner_d3 = &d3.symbols[0].children[0];
+    assert_eq!(inner_d3.name, "Inner");
+    assert_eq!(inner_d3.children.len(), 1);
+    assert_eq!(inner_d3.children[0].name, "method");
+    assert!(inner_d3.children[0].children.is_empty());
+    let run_d3 = &d3.symbols[1].children[0];
+    assert_eq!(run_d3.name, "run");
+    assert_eq!(run_d3.children.len(), 1);
+    assert_eq!(run_d3.children[0].name, "step");
+
+    // depth 4: full 4-level hierarchy with signatures and docstrings preserved
+    let d4 = outline_at(4, true, true)?;
+    let method_d4 = &d4.symbols[0].children[0].children[0];
+    assert_eq!(method_d4.name, "method");
+    assert!(
+        method_d4
+            .signature
+            .as_deref()
+            .is_some_and(|s| s.contains("def method"))
+    );
+    assert!(
+        method_d4
+            .docstring
+            .as_deref()
+            .is_some_and(|d| d.contains("Method doc"))
+    );
+    assert_eq!(method_d4.children.len(), 1);
+    let helper_d4 = &method_d4.children[0];
+    assert_eq!(helper_d4.name, "helper");
+    assert!(
+        helper_d4
+            .signature
+            .as_deref()
+            .is_some_and(|s| s.contains("def helper"))
+    );
+    assert!(
+        helper_d4
+            .docstring
+            .as_deref()
+            .is_some_and(|d| d.contains("Helper doc"))
+    );
+
+    // Flags propagate down to depth 3/4 nodes
+    let d4_no_meta = outline_at(4, false, false)?;
+    let method_no_meta = &d4_no_meta.symbols[0].children[0].children[0];
+    assert!(method_no_meta.signature.is_none());
+    assert!(method_no_meta.docstring.is_none());
+    let helper_no_meta = &method_no_meta.children[0];
+    assert_eq!(helper_no_meta.name, "helper");
+    assert!(helper_no_meta.signature.is_none());
+    assert!(helper_no_meta.docstring.is_none());
+
+    Ok(())
+}
+
+#[test]
+fn outline_inlines_bodies_and_marks_unavailable_at_depth_3_plus() -> Result<()> {
+    let (dir, runtime) =
+        python_fixture(&[("deep.py", DEEP_PYTHON_FIXTURE)], ServerConfig::default())?;
+
+    let mut args = outline_args("deep.py", None, None);
+    args.depth = 4;
+    args.include_bodies_for = Some(vec!["helper".to_string(), "step".to_string()]);
+    let response = runtime.list_file_outline(args)?;
+    assert!(!response.partial);
+
+    let outer = &response.symbols[0];
+    let inner = &outer.children[0];
+    let method = &inner.children[0];
+    let helper = &method.children[0];
+    assert!(outer.body.is_none());
+    assert!(inner.body.is_none());
+    assert!(method.body.is_none());
+    assert!(
+        helper
+            .body
+            .as_deref()
+            .is_some_and(|body| body.contains("return 42")),
+        "expected depth-4 helper body, got {:?}",
+        helper.body
+    );
+
+    let step = &response.symbols[1].children[0].children[0];
+    assert!(
+        step.body
+            .as_deref()
+            .is_some_and(|body| body.contains("return 7")),
+        "expected depth-3 step body, got {:?}",
+        step.body
+    );
+
+    // Missing source marks requested depth-3/4 symbols unavailable while keeping the tree intact
+    fs::remove_file(dir.path().join("deep.py"))?;
+    let mut missing_args = outline_args("deep.py", None, None);
+    missing_args.depth = 4;
+    missing_args.include_bodies_for = Some(vec!["helper".to_string(), "step".to_string()]);
+    let degraded = runtime.list_file_outline(missing_args)?;
+    assert!(degraded.partial);
+    let degraded_method = &degraded.symbols[0].children[0].children[0];
+    assert!(degraded_method.body_unavailable.is_none());
+    let degraded_helper = &degraded_method.children[0];
+    assert!(degraded_helper.body.is_none());
+    assert!(
+        degraded_helper
+            .body_unavailable
+            .as_deref()
+            .is_some_and(|reason| reason.contains("body unavailable")),
+        "{:?}",
+        degraded_helper.body_unavailable
+    );
+    let degraded_step = &degraded.symbols[1].children[0].children[0];
+    assert!(degraded_step.body.is_none());
+    assert!(
+        degraded_step
+            .body_unavailable
+            .as_deref()
+            .is_some_and(|reason| reason.contains("body unavailable")),
+        "{:?}",
+        degraded_step.body_unavailable
+    );
+
+    Ok(())
+}
+
+#[test]
+fn outline_pagination_and_budget_preserve_deep_children_of_kept_roots() -> Result<()> {
+    let (dir, runtime) =
+        python_fixture(&[("deep.py", DEEP_PYTHON_FIXTURE)], ServerConfig::default())?;
+
+    // Pagination operates on top-level roots and keeps each root's full depth-4 subtree
+    let mut page1_args = outline_args("deep.py", Some(1), Some(0));
+    page1_args.depth = 4;
+    let page1 = runtime.list_file_outline(page1_args)?;
+    assert_eq!(page1.total, 2);
+    assert!(page1.truncated);
+    assert_eq!(page1.next_offset, Some(1));
+    assert_eq!(page1.symbols.len(), 1);
+    assert_eq!(page1.symbols[0].name, "Outer");
+    assert_eq!(
+        page1.symbols[0].children[0].children[0].children[0].name,
+        "helper"
+    );
+
+    let mut page2_args = outline_args("deep.py", Some(1), Some(1));
+    page2_args.depth = 4;
+    let page2 = runtime.list_file_outline(page2_args)?;
+    assert_eq!(page2.total, 2);
+    assert!(!page2.truncated);
+    assert_eq!(page2.next_offset, None);
+    assert_eq!(page2.symbols.len(), 1);
+    assert_eq!(page2.symbols[0].name, "Second");
+    assert_eq!(page2.symbols[0].children[0].children[0].name, "step");
+
+    // Byte-budget shrinking drops whole roots from the back without stripping depth-4 children
+    let mut full_args = outline_args("deep.py", None, None);
+    full_args.depth = 4;
+    let full = runtime.list_file_outline(full_args)?;
+    let full_len = serde_json::to_string(&full)?.len();
+    let page1_len = serde_json::to_string(&page1)?.len();
+    assert!(
+        page1_len < full_len,
+        "expected single-root page ({page1_len}) to be smaller than full outline ({full_len})"
+    );
+    let budget = (page1_len + full_len) / 2;
+    let budgeted_runtime = Runtime::new(
+        dir.path().to_path_buf(),
+        db_path(dir.path()),
+        TsIndexConfig {
+            server: ServerConfig {
+                max_response_chars: budget,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        vec!["python".to_string()],
+    );
+    let mut budgeted_args = outline_args("deep.py", None, None);
+    budgeted_args.depth = 4;
+    let shrunk = budgeted_runtime.list_file_outline(budgeted_args)?;
+    assert!(serde_json::to_string(&shrunk)?.len() <= budget);
+    assert!(shrunk.truncated);
+    assert_eq!(shrunk.next_offset, Some(1));
+    assert_eq!(shrunk.symbols.len(), 1);
+    assert_eq!(shrunk.symbols[0].name, "Outer");
+    assert_eq!(
+        shrunk.symbols[0].children[0].children[0].children[0].name, "helper",
+        "budget shrinking must drop whole roots, never deep children of a kept root"
+    );
+
+    Ok(())
+}

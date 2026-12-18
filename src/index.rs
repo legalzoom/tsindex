@@ -6205,12 +6205,14 @@ fn build_outline(
     include_docstrings: bool,
 ) -> Vec<OutlineSymbol> {
     fn build_node(
-        symbol: &IndexedSymbol,
-        children: &[IndexedSymbol],
+        index: usize,
+        symbols: &[IndexedSymbol],
+        direct_children: &[Vec<usize>],
         depth: usize,
         include_signatures: bool,
         include_docstrings: bool,
     ) -> OutlineSymbol {
+        let symbol = &symbols[index];
         OutlineSymbol {
             kind: symbol.kind.clone(),
             name: symbol.name.clone(),
@@ -6227,7 +6229,19 @@ fn build_outline(
             body: None,
             body_unavailable: None,
             children: if depth > 1 {
-                build_outline(children, depth - 1, include_signatures, include_docstrings)
+                direct_children[index]
+                    .iter()
+                    .map(|&child| {
+                        build_node(
+                            child,
+                            symbols,
+                            direct_children,
+                            depth - 1,
+                            include_signatures,
+                            include_docstrings,
+                        )
+                    })
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -6244,7 +6258,7 @@ fn build_outline(
             && (outer.end_row, outer.end_col) >= (inner.end_row, inner.end_col)
             && (outer.start_row, outer.start_col) != (inner.start_row, inner.start_col)
     }
-    let mut direct_children: Vec<Vec<IndexedSymbol>> = vec![Vec::new(); symbols.len()];
+    let mut direct_children: Vec<Vec<usize>> = vec![Vec::new(); symbols.len()];
     let mut root_indices = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
     for (index, symbol) in symbols.iter().enumerate() {
@@ -6255,7 +6269,7 @@ fn build_outline(
             stack.pop();
         }
         match stack.last() {
-            Some(&parent) => direct_children[parent].push(symbol.clone()),
+            Some(&parent) => direct_children[parent].push(index),
             None => root_indices.push(index),
         }
         stack.push(index);
@@ -6264,8 +6278,9 @@ fn build_outline(
         .into_iter()
         .map(|index| {
             build_node(
-                &symbols[index],
-                &direct_children[index],
+                index,
+                symbols,
+                &direct_children,
                 depth,
                 include_signatures,
                 include_docstrings,
@@ -8998,5 +9013,104 @@ class K2:\n    def dup(self):\n        return 9\n"
         assert_eq!(line_terminator("a\r\nb\r\nc\n"), "\r\n");
         assert_eq!(line_terminator("a\nb\r\nc\n"), "\n");
         assert_eq!(line_terminator("no newline"), "\n");
+    }
+
+    #[test]
+    fn build_outline_preserves_deep_nesting_and_flags() {
+        let sym = |id: i64, kind: &str, name: &str, start: (usize, usize), end: (usize, usize)| {
+            IndexedSymbol {
+                id,
+                file_id: 1,
+                repo: "r".to_string(),
+                file: "nested.py".to_string(),
+                language: "python".to_string(),
+                kind: kind.to_string(),
+                name: name.to_string(),
+                qualified: None,
+                start_row: start.0,
+                start_col: start.1,
+                end_row: end.0,
+                end_col: end.1,
+                signature: Some(format!("sig {name}")),
+                docstring: Some(format!("doc {name}")),
+                source_sha: "sha".to_string(),
+                partial: false,
+            }
+        };
+
+        let symbols = vec![
+            sym(1, "class", "Outer", (1, 0), (20, 0)),
+            sym(2, "class", "Inner", (2, 4), (15, 0)),
+            sym(3, "method", "method", (3, 8), (12, 0)),
+            sym(4, "function", "helper", (4, 12), (7, 0)),
+            sym(5, "function", "helper_two", (8, 12), (10, 0)),
+            sym(6, "method", "other_method", (13, 8), (14, 0)),
+            sym(7, "method", "sibling", (16, 4), (19, 0)),
+            sym(8, "class", "SecondRoot", (22, 0), (28, 0)),
+            sym(9, "method", "run", (23, 4), (27, 0)),
+            sym(10, "function", "step", (24, 8), (26, 0)),
+        ];
+
+        for depth in [0, 1] {
+            let roots = build_outline(&symbols, depth, true, true);
+            assert_eq!(
+                roots.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+                vec!["Outer", "SecondRoot"]
+            );
+            assert!(roots.iter().all(|n| n.children.is_empty()));
+        }
+
+        let d2 = build_outline(&symbols, 2, true, true);
+        assert_eq!(
+            d2[0]
+                .children
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Inner", "sibling"]
+        );
+        assert!(d2[0].children.iter().all(|n| n.children.is_empty()));
+        assert_eq!(d2[1].children.len(), 1);
+        assert_eq!(d2[1].children[0].name, "run");
+        assert!(d2[1].children[0].children.is_empty());
+
+        let d3 = build_outline(&symbols, 3, true, true);
+        let inner_d3 = &d3[0].children[0];
+        assert_eq!(
+            inner_d3
+                .children
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["method", "other_method"]
+        );
+        assert!(inner_d3.children[0].children.is_empty());
+        assert_eq!(d3[1].children[0].children.len(), 1);
+        assert_eq!(d3[1].children[0].children[0].name, "step");
+
+        let d4 = build_outline(&symbols, 4, true, true);
+        let method_d4 = &d4[0].children[0].children[0];
+        assert_eq!(
+            method_d4
+                .children
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["helper", "helper_two"]
+        );
+        assert_eq!(
+            method_d4.children[0].signature.as_deref(),
+            Some("sig helper")
+        );
+        assert_eq!(
+            method_d4.children[0].docstring.as_deref(),
+            Some("doc helper")
+        );
+
+        let d4_no_meta = build_outline(&symbols, 4, false, false);
+        let helper_no_meta = &d4_no_meta[0].children[0].children[0].children[0];
+        assert_eq!(helper_no_meta.name, "helper");
+        assert!(helper_no_meta.signature.is_none());
+        assert!(helper_no_meta.docstring.is_none());
     }
 }

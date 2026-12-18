@@ -254,17 +254,41 @@ fn dart_shebang(line: &[u8]) -> bool {
     // Inspect the executable before other language heuristics inspect its
     // arguments. A shell script path may contain "dart", and a Dart script
     // path may itself mention a different interpreter.
-    match words.next().map(executable) {
-        Some(command) if command.eq_ignore_ascii_case(b"dart") => true,
-        Some(command) if command.eq_ignore_ascii_case(b"env") => {
-            let command = match words.next() {
-                Some(b"-S" | b"--split-string") => words.next(),
-                command => command,
-            };
-            command.is_some_and(|command| executable(command).eq_ignore_ascii_case(b"dart"))
-        }
-        _ => false,
+    let is_dart = |command| executable(command).eq_ignore_ascii_case(b"dart");
+    let Some(launcher) = words.next() else {
+        return false;
+    };
+    if !executable(launcher).eq_ignore_ascii_case(b"env") {
+        return is_dart(launcher);
     }
+    while let Some(word) = words.next() {
+        match word {
+            b"-S" | b"--split-string" | b"-i" | b"--ignore-environment" => {}
+            // Options that consume the following token must skip it even
+            // when its value happens to be "dart".
+            b"-u" | b"--unset" | b"-C" | b"--chdir" | b"--argv0" => {
+                words.next();
+            }
+            b"--" => return words.next().is_some_and(is_dart),
+            _ => {
+                if let Some(command) = word
+                    .strip_prefix(b"-S")
+                    .or_else(|| word.strip_prefix(b"--split-string="))
+                {
+                    return is_dart(command);
+                }
+                if word.starts_with(b"--unset=")
+                    || word.starts_with(b"--chdir=")
+                    || word.starts_with(b"--argv0=")
+                    || (!word.starts_with(b"-") && word.contains(&b'='))
+                {
+                    continue;
+                }
+                return is_dart(word);
+            }
+        }
+    }
+    false
 }
 
 fn detect_shebang_language(path: &Path) -> Result<Option<&'static str>> {
@@ -1052,6 +1076,11 @@ mod dart_smoke {
         for (line, expected) in [
             ("#!/usr/bin/dart", Some("dart")),
             ("#!/usr/bin/env -S dart run node.dart", Some("dart")),
+            ("#!/usr/bin/env -S -i MODE=test dart", Some("dart")),
+            ("#!/usr/bin/env -Sdart", Some("dart")),
+            ("#!/usr/bin/env --split-string=dart", Some("dart")),
+            ("#!/usr/bin/env -S -u dart python", Some("python")),
+            ("#!/usr/bin/env -S MODE=dart dartboard", None),
             ("#!/bin/sh /dart-task", Some("bash")),
             ("#!/usr/bin/env dartboard", None),
             ("#!/opt/dart-sdk/bin/dartfmt", None),

@@ -650,9 +650,11 @@ void testOrders() {
 
 #[test]
 fn dart_constructor_names_and_fields_follow_their_owners() -> Result<()> {
-    let source = r#"extension type const Token<T>._(T value) {
+    let source = r#"/** Wraps a value while retaining its type. */
+extension type const Token<T>._(T value) {
   /** Returns the representation.
       A second line without a leading star. */
+  @deprecated
   T get unwrapped => value;
 }
 
@@ -766,9 +768,13 @@ class Concrete implements Redirecting {
     // "offset" is a constructor parameter without var/final. "bright" is
     // an enum entry using a named constructor, so neither is another method.
     assert_eq!(runtime.get_symbol(symbol_args("offset"))?.total, 0);
-    let mut phantom = symbol_args("_");
-    phantom.kind = Some("type".into());
-    assert_eq!(runtime.get_symbol(phantom)?.total, 0);
+    // The only symbol named "_" is the constructor, across all symbol kinds.
+    assert_eq!(runtime.get_symbol(symbol_args("_"))?.total, 1);
+    let token = runtime.get_symbol(symbol_args("Token"))?;
+    assert_eq!(
+        token.matches[0].docstring.as_deref(),
+        Some("Wraps a value while retaining its type.")
+    );
 
     let getter = runtime.get_symbol(symbol_args("unwrapped"))?;
     assert_eq!(
@@ -787,11 +793,27 @@ class Concrete implements Redirecting {
 
 #[test]
 fn dart_multi_binding_edits_leave_all_bindings_intact() -> Result<()> {
-    let source =
-        "const int a = 1, b = 2;\nclass Pair {\n  int left = 3, right = 4;\n  int alone = 5;\n}\n";
+    let source = r#"const int a = 1, b = 2;
+
+abstract class Pair {
+  int left = 3, right = 4;
+  static final int one = 1, two = 2;
+  abstract int p, q;
+  int alone = 5;
+}
+
+class Header(
+  final int alone
+);
+"#;
     let (dir, runtime) = fixture(&["dart"], &[("pair.dart", source)])?;
     let path = dir.path().join("pair.dart");
-    for (name, qualified) in [("a", "a"), ("left", "Pair.left")] {
+    for (name, qualified) in [
+        ("a", "a"),
+        ("left", "Pair.left"),
+        ("one", "Pair.one"),
+        ("p", "Pair.p"),
+    ] {
         let request = serde_json::from_value(serde_json::json!({
             "file": "pair.dart",
             "kind": "variable",
@@ -813,9 +835,18 @@ fn dart_multi_binding_edits_leave_all_bindings_intact() -> Result<()> {
         "qualified": "Pair.alone",
         "new_body": "  int alone = 6;"
     }))?)?;
+    runtime.replace_symbol(serde_json::from_value(serde_json::json!({
+        "file": "pair.dart",
+        "kind": "variable",
+        "name": "alone",
+        "qualified": "Header.alone",
+        "new_body": "  final num alone"
+    }))?)?;
     assert_eq!(
         fs::read_to_string(path)?,
-        source.replace("alone = 5", "alone = 6")
+        source
+            .replace("alone = 5", "alone = 6")
+            .replace("final int alone", "final num alone")
     );
     Ok(())
 }

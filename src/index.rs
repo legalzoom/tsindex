@@ -20,7 +20,10 @@ use tree_sitter::{Node, Parser, Query, QueryCapture, QueryCursor};
 use crate::config::{RepoConfig, ServerConfig, TsIndexConfig};
 use crate::detect::detect_languages;
 use crate::ignore_inputs::{IgnoreInputs, existing_parent as existing_watch_parent};
-use crate::lang::{LanguageSpec, detect_language_from_file, lookup_language};
+use crate::lang::{
+    LanguageSpec, dart_constructor, dart_type_name, dart_variable_binding,
+    detect_language_from_file, lookup_language,
+};
 use crate::model::{
     Diagnostic, EnclosingHit, EnclosingSymbolResponse, FileOutlineResponse, FileRefCount,
     FindReferencesResponse, GetSymbolResponse, IndexedSymbol, NameRefCount, OutlineSymbol,
@@ -1302,6 +1305,57 @@ impl Runtime {
         }
     }
 
+    /// Project containment, navigation and body coordinates in the order
+    /// expected by `indexed_symbol_from_row`. Only Dart files with disjoint
+    /// spans need the extra table. Old catalogs and immutable bases can omit it.
+    fn symbol_select(&self, conn: &Connection) -> Result<String> {
+        let local = table_exists(conn, "dart_ranges")?;
+        // The metadata table can exist before a checkout has a base pin.
+        // Only query a base that this read snapshot actually attached.
+        let attached: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name='overlay_base')",
+            [],
+            |row| row.get(0),
+        )?;
+        let base = attached && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM overlay_base.sqlite_master WHERE type='table' AND name='dart_ranges')",
+            [], |row| row.get::<_, bool>(0),
+        )?;
+        // Look up each visible symbol by its signed id. Joining a UNION of
+        // both range tables would materialize every range for a single hit.
+        let mut joins = String::new();
+        if local {
+            joins.push_str(" LEFT JOIN main.dart_ranges d ON d.symbol_id = sym.id");
+        }
+        if base {
+            joins.push_str(" LEFT JOIN overlay_base.dart_ranges b ON b.symbol_id = -sym.id");
+        }
+        let extra = [
+            "selector_row",
+            "selector_col",
+            "selector_end",
+            "decl_start",
+            "decl_end",
+        ]
+        .map(|column| match (local, base) {
+            (true, true) => format!("COALESCE(d.{column}, b.{column}) AS {column}"),
+            (true, false) => format!("d.{column}"),
+            (false, true) => format!("b.{column}"),
+            (false, false) => format!("NULL AS {column}"),
+        })
+        .join(", ");
+        let partial = self.partial_projection();
+        Ok(format!(
+            "SELECT s.id, s.file_id, r.name, f.path, f.language, s.kind, s.name, s.qualified,
+              s.start_row, s.start_col, s.end_row, s.end_col, s.signature, s.docstring, f.sha, {partial},
+              s.selector_row, s.selector_col, s.selector_end,
+              COALESCE(s.decl_start, s.start_row), COALESCE(s.decl_end, s.end_row)
+            FROM (SELECT sym.*, {extra} FROM symbols sym {joins}) s
+            JOIN files f ON f.id = s.file_id
+            JOIN repos r ON r.id = f.repo_id"
+        ))
+    }
+
     pub fn get_symbol(&self, args: GetSymbolArgs) -> Result<GetSymbolResponse> {
         let conn = self.open_read_conn()?;
         let (matcher, mut diagnostics) =
@@ -1339,15 +1393,10 @@ impl Runtime {
         // Bind names followed by the optional repo filter. Apply kind after
         // collecting candidates so a mismatch can report the kinds found.
         let placeholders = vec!["?"; names.len()].join(", ");
-        let partial = self.partial_projection();
+        let select = self.symbol_select(&conn)?;
         let sql = format!(
             r#"
-            SELECT
-              s.id, s.file_id, r.name, f.path, f.language, s.kind, s.name, s.qualified,
-              s.start_row, s.start_col, s.end_row, s.end_col, s.signature, s.docstring, f.sha, {partial}
-            FROM symbols s
-            JOIN files f ON f.id = s.file_id
-            JOIN repos r ON r.id = f.repo_id
+            {select}
             WHERE s.name IN ({placeholders})
               AND (? IS NULL OR r.name = ?)
             ORDER BY s.name, r.name, f.path, s.start_row, s.start_col
@@ -1370,7 +1419,7 @@ impl Runtime {
         // set is bounded by the index size and (in practice) by the few
         // names a caller requests, so materializing is cheap relative to the
         // body reads that follow.
-        let mut buckets: Vec<Vec<IndexedSymbol>> = Vec::with_capacity(names.len());
+        let mut buckets: Vec<Vec<SymbolRecord>> = Vec::with_capacity(names.len());
         {
             // Map requested-name -> bucket index, preserving request order.
             let mut order: HashMap<String, usize> = HashMap::new();
@@ -1379,7 +1428,8 @@ impl Runtime {
             }
             buckets.resize(names.len(), Vec::new());
             while let Some(row) = rows.next()? {
-                let symbol = indexed_symbol_from_row(row)?;
+                let record = indexed_symbol_from_row(row)?;
+                let symbol = &record.symbol;
                 if matcher
                     .as_ref()
                     .is_some_and(|matcher| !matcher.is_match(&symbol.repo, &symbol.file))
@@ -1387,7 +1437,7 @@ impl Runtime {
                     continue;
                 }
                 if let Some(&bucket) = order.get(&symbol.name) {
-                    buckets[bucket].push(symbol);
+                    buckets[bucket].push(record);
                 }
             }
         }
@@ -1395,10 +1445,10 @@ impl Runtime {
         if let Some(kind) = &args.kind {
             for (name, bucket) in names.iter().zip(&mut buckets) {
                 let mut kinds = std::collections::BTreeMap::new();
-                for symbol in bucket.iter() {
-                    *kinds.entry(symbol.kind.clone()).or_default() += 1;
+                for record in bucket.iter() {
+                    *kinds.entry(record.symbol.kind.clone()).or_default() += 1;
                 }
-                bucket.retain(|symbol| &symbol.kind == kind);
+                bucket.retain(|record| &record.symbol.kind == kind);
                 if bucket.is_empty() && !kinds.is_empty() {
                     let mut diagnostic = Diagnostic::new(
                         "kind_filtered_out",
@@ -1443,7 +1493,12 @@ impl Runtime {
             let bucket_len = bucket.len();
             let available = bucket_len.saturating_sub(offset);
             let mut bucket_matches = Vec::with_capacity(available.min(per_name));
-            for symbol in bucket.into_iter().skip(offset).take(per_name) {
+            for SymbolRecord {
+                symbol,
+                navigation,
+                body_rows,
+            } in bucket.into_iter().skip(offset).take(per_name)
+            {
                 let (body, stale) = if args.include_body {
                     let opts = BodyOpts {
                         context_lines: args.context_lines,
@@ -1465,8 +1520,8 @@ impl Runtime {
                         &StaleSymbolLocator {
                             name: &symbol.name,
                             kind: &symbol.kind,
-                            start_row: symbol.start_row,
-                            end_row: symbol.end_row,
+                            start_row: body_rows.0,
+                            end_row: body_rows.1,
                         },
                         args.context_lines,
                     );
@@ -1486,10 +1541,7 @@ impl Runtime {
                     name: symbol.name,
                     qualified: symbol.qualified,
                     signature: symbol.signature,
-                    range: SourceRange {
-                        start: RangePoint(symbol.start_row, symbol.start_col),
-                        end: RangePoint(symbol.end_row, symbol.end_col),
-                    },
+                    range: navigation,
                     docstring: symbol.docstring,
                     body,
                     stale,
@@ -1632,7 +1684,8 @@ impl Runtime {
         // Shared with the post-write re-derivation below so both agree;
         // `rows` is the caller's `row` here and the spliced region there.
         let select = |symbols: &[ExtractedSymbol],
-                      rows: std::ops::Range<usize>|
+                      rows: std::ops::Range<usize>,
+                      by_selector: bool|
          -> Vec<(ExtractedSymbol, Option<String>)> {
             let qualified = qualify_symbols(symbols);
             symbols
@@ -1645,7 +1698,16 @@ impl Runtime {
                         .as_deref()
                         .is_none_or(|wanted| qualified.as_deref().unwrap_or(&symbol.name) == wanted)
                 })
-                .filter(|(symbol, _)| rows.contains(&symbol.start_row))
+                .filter(|(symbol, _)| {
+                    // A caller supplies the published selector row, but after a
+                    // write only the edited body rows may identify the new match.
+                    let row = if by_selector {
+                        symbol.navigation_range().start.0
+                    } else {
+                        symbol.start_row
+                    };
+                    rows.contains(&row)
+                })
                 .map(|(symbol, qualified)| (symbol.clone(), qualified))
                 .collect()
         };
@@ -1653,7 +1715,7 @@ impl Runtime {
             .row
             .map(|row| row.saturating_sub(1)..row)
             .unwrap_or(0..usize::MAX);
-        let mut matches = select(&parsed.symbols, requested_rows);
+        let mut matches = select(&parsed.symbols, requested_rows, true);
         if matches.is_empty() {
             return Err(anyhow!(
                 "no symbol named `{}`{}{}{} found in {}",
@@ -1680,7 +1742,7 @@ impl Runtime {
                         "{} `{}` at line {}",
                         symbol.kind,
                         qualified.as_deref().unwrap_or(&symbol.name),
-                        symbol.start_row + 1
+                        symbol.navigation_range().start.0 + 1
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1694,10 +1756,16 @@ impl Runtime {
             ));
         }
         let (target, _) = matches.remove(0);
-        let old_range = SourceRange {
-            start: RangePoint(target.start_row, target.start_col),
-            end: RangePoint(target.end_row, target.end_col),
-        };
+        // Dart indexes each binding of a comma-separated declaration under its
+        // own span for containment and navigation. Refusing whole-line edits
+        // here prevents replacing one binding from corrupting sibling bindings.
+        if target.declaration_rows.is_some() {
+            return Err(anyhow!(
+                "Dart variable `{}` shares its declaration with other variables; edit the declaration as a whole",
+                target.name
+            ));
+        }
+        let old_range = target.navigation_range();
         let kind = target.kind.clone();
 
         // The body the agent sees from get_symbol is whole lines, so the
@@ -1770,11 +1838,8 @@ impl Runtime {
         let new_range = parse_file(&spec, new_source.as_bytes())
             .ok()
             .and_then(
-                |reparsed| match select(&reparsed.symbols, spliced_rows).as_slice() {
-                    [(symbol, _)] => Some(SourceRange {
-                        start: RangePoint(symbol.start_row, symbol.start_col),
-                        end: RangePoint(symbol.end_row, symbol.end_col),
-                    }),
+                |reparsed| match select(&reparsed.symbols, spliced_rows, false).as_slice() {
+                    [(symbol, _)] => Some(symbol.navigation_range()),
                     _ => None,
                 },
             );
@@ -1826,28 +1891,24 @@ impl Runtime {
         }
 
         let (file_id, repo, _, language, file_sha, file_partial) = files[0].clone();
+        let select = self.symbol_select(&conn)?;
         let mut stmt = conn.prepare(&format!(
             r#"
-            SELECT
-              s.id, s.file_id, r.name, f.path, f.language, s.kind, s.name, s.qualified,
-              s.start_row, s.start_col, s.end_row, s.end_col, s.signature, s.docstring, f.sha, {partial}
-            FROM symbols s
-            JOIN files f ON f.id = s.file_id
-            JOIN repos r ON r.id = f.repo_id
+            {select}
             WHERE s.file_id = ?1
             ORDER BY s.start_row, s.start_col, s.end_row, s.end_col
             "#,
         ))?;
-        let mut symbols = stmt
+        let mut records = stmt
             .query_map([file_id], indexed_symbol_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         // Imports are top-level and childless, so dropping them here doesn't
         // disturb the containment-based nesting of everything else.
         if !args.include_imports {
-            symbols.retain(|symbol| symbol.kind != "import");
+            records.retain(|record| record.symbol.kind != "import");
         }
         let mut symbols = build_outline(
-            &symbols,
+            &records,
             args.depth,
             args.include_signatures,
             args.include_docstrings,
@@ -1875,6 +1936,22 @@ impl Runtime {
             .filter(|names| !names.is_empty())
         {
             let wanted: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+            // Captures can share a name and start position. Keep distinct
+            // kinds and endpoints when mapping each outline node to its body.
+            let requested: OutlineBodies = records
+                .iter()
+                .filter(|r| wanted.contains(r.symbol.name.as_str()))
+                .map(|r| {
+                    (
+                        (
+                            r.symbol.name.as_str(),
+                            r.symbol.kind.as_str(),
+                            &r.navigation,
+                        ),
+                        r.body_rows,
+                    )
+                })
+                .collect();
             let path = self.source_path(&repo, &args.file)?;
             // Verify the indexed SHA against the live file before slicing any
             // body — a stale index would attach the wrong source. On a
@@ -1889,7 +1966,7 @@ impl Runtime {
             // whole call — the outline is still valid and useful on its own.
             if let Err(e) = attach_outline_bodies_verified(
                 &mut symbols,
-                &wanted,
+                &requested,
                 &path,
                 &file_sha,
                 resolve_body_limit(&self.config.server, args.max_body_lines),
@@ -2399,15 +2476,15 @@ impl Runtime {
         // primitives behave consistently when paths collide.
         let mut files_stmt = conn.prepare(
             r#"
-            SELECT r.name
+            SELECT r.name, f.id, f.language = 'dart'
             FROM files f
             JOIN repos r ON r.id = f.repo_id
             WHERE f.path = ?1 AND (?2 IS NULL OR r.name = ?2)
             "#,
         )?;
-        let candidate_repos: Vec<String> = files_stmt
+        let candidate_repos: Vec<(String, i64, bool)> = files_stmt
             .query_map(params![args.file.clone(), args.repo.clone()], |row| {
-                row.get::<_, String>(0)
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
@@ -2420,8 +2497,33 @@ impl Runtime {
                 args.file
             ));
         }
-        let resolved_repo = candidate_repos[0].clone();
+        let (resolved_repo, file_id, is_dart) = candidate_repos[0].clone();
 
+        // Filter the visible file and candidate rows before joining extra
+        // ranges. Only Dart methods can have a selector before their body.
+        // Keeping these predicates on symbols lets SQLite apply them within
+        // both arms of the checkout view, even with the selector OR below.
+        let select = self.symbol_select(&conn)?;
+        let mut stmt = conn.prepare(&format!(
+            r#"
+            {select}
+            WHERE s.file_id = ?1 AND s.end_row >= ?3
+              AND (s.start_row <= ?3 OR (?2 AND s.kind = 'method'))
+              AND (
+                (s.start_row <= ?3 AND (?4 IS NULL OR (
+                      (s.start_row < ?3 OR s.start_col <= ?4)
+                  AND (s.end_row   > ?3 OR s.end_col   >  ?4)
+                )))
+                OR (s.selector_row = ?3 AND
+                    (?4 IS NULL OR (s.selector_col <= ?4 AND s.selector_end > ?4)))
+              )
+            ORDER BY (s.end_row - s.start_row) ASC,
+                     s.start_row DESC,
+                     s.start_col DESC,
+                     s.end_row ASC,
+                     s.end_col ASC
+            "#,
+        ))?;
         let depth = args.depth.max(1);
 
         let effective_max_body_lines = resolve_body_limit(&self.config.server, args.max_body_lines);
@@ -2441,7 +2543,7 @@ impl Runtime {
             // Resolve rows into EnclosingHits for a given window of the
             // request. Returned as a closure so the budget-shrink loop can
             // rebuild smaller pages without duplicating the lookup logic.
-            let build = |window: &[usize]| -> Result<Vec<EnclosingHit>> {
+            let mut build = |window: &[usize]| -> Result<Vec<EnclosingHit>> {
                 let mut results = Vec::with_capacity(window.len());
                 for &row in window {
                     // Input rows are 1-based (the wire convention); the
@@ -2453,9 +2555,9 @@ impl Runtime {
                         .checked_sub(1)
                         .ok_or_else(|| anyhow!("enclosing_symbol rows are 1-based; received 0"))?;
                     let matches = self.enclosing_matches(
-                        &conn,
-                        &args.file,
-                        &resolved_repo,
+                        &mut stmt,
+                        file_id,
+                        is_dart,
                         internal_row,
                         None,
                         depth,
@@ -2534,9 +2636,9 @@ impl Runtime {
         let mut guard = 0;
         loop {
             let mut matches = self.enclosing_matches(
-                &conn,
-                &args.file,
-                &resolved_repo,
+                &mut stmt,
+                file_id,
+                is_dart,
                 internal_row,
                 args.col,
                 depth_kept,
@@ -2549,9 +2651,9 @@ impl Runtime {
                 && let Some(col) = args.col
             {
                 matches = self.enclosing_matches(
-                    &conn,
-                    &args.file,
-                    &resolved_repo,
+                    &mut stmt,
+                    file_id,
+                    is_dart,
                     internal_row,
                     None,
                     depth_kept,
@@ -2611,9 +2713,9 @@ impl Runtime {
     #[allow(clippy::too_many_arguments)]
     fn enclosing_matches(
         &self,
-        conn: &Connection,
-        file: &str,
-        repo: &str,
+        stmt: &mut rusqlite::Statement<'_>,
+        file_id: i64,
+        is_dart: bool,
         row: usize,
         col: Option<usize>,
         depth: usize,
@@ -2624,42 +2726,23 @@ impl Runtime {
         let row_param: i64 = row as i64;
         let col_param: Option<i64> = col.map(|value| value as i64);
 
-        let partial = self.partial_projection();
-        let mut stmt = conn.prepare(&format!(
-            r#"
-            SELECT
-              s.id, s.file_id, r.name, f.path, f.language, s.kind, s.name, s.qualified,
-              s.start_row, s.start_col, s.end_row, s.end_col, s.signature, s.docstring, f.sha, {partial}
-            FROM symbols s
-            JOIN files f ON f.id = s.file_id
-            JOIN repos r ON r.id = f.repo_id
-            WHERE f.path = ?1
-              AND r.name = ?2
-              AND s.start_row <= ?3
-              AND s.end_row   >= ?3
-              AND (?4 IS NULL OR (
-                    (s.start_row < ?3 OR s.start_col <= ?4)
-                AND (s.end_row   > ?3 OR s.end_col   >  ?4)
-              ))
-            ORDER BY (s.end_row - s.start_row) ASC,
-                     s.start_row DESC,
-                     s.start_col DESC,
-                     s.end_row ASC,
-                     s.end_col ASC
-            "#,
-        ))?;
         let symbols = stmt
             .query_map(
-                params![file, repo, row_param, col_param],
+                params![file_id, is_dart, row_param, col_param],
                 indexed_symbol_from_row,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let mut taken: Vec<IndexedSymbol> = symbols.into_iter().take(depth.max(1)).collect();
+        let mut taken: Vec<SymbolRecord> = symbols.into_iter().take(depth.max(1)).collect();
         taken.reverse();
 
         let mut matches = Vec::with_capacity(taken.len());
-        for symbol in taken {
+        for SymbolRecord {
+            symbol,
+            navigation,
+            body_rows,
+        } in taken
+        {
             let (body, stale_omitted) = if include_body {
                 // Same per-match stale tolerance as get_symbol: relocate from
                 // live source on a stale index, else omit just this body and
@@ -2674,8 +2757,8 @@ impl Runtime {
                     &StaleSymbolLocator {
                         name: &symbol.name,
                         kind: &symbol.kind,
-                        start_row: symbol.start_row,
-                        end_row: symbol.end_row,
+                        start_row: body_rows.0,
+                        end_row: body_rows.1,
                     },
                     context_lines,
                 );
@@ -2694,10 +2777,7 @@ impl Runtime {
                 name: symbol.name,
                 qualified: symbol.qualified,
                 signature: symbol.signature,
-                range: SourceRange {
-                    start: RangePoint(symbol.start_row, symbol.start_col),
-                    end: RangePoint(symbol.end_row, symbol.end_col),
-                },
+                range: navigation,
                 docstring: symbol.docstring,
                 body,
                 stale: stale_omitted,
@@ -3306,6 +3386,17 @@ struct ExtractedSymbol {
     end_col: usize,
     signature: Option<String>,
     docstring: Option<String>,
+    declaration_rows: Option<(usize, usize)>,
+    selector: Option<SourceRange>,
+}
+
+impl ExtractedSymbol {
+    fn navigation_range(&self) -> SourceRange {
+        self.selector.clone().unwrap_or(SourceRange {
+            start: RangePoint(self.start_row, self.start_col),
+            end: RangePoint(self.end_row, self.end_col),
+        })
+    }
 }
 
 struct StaleSymbolLocator<'a> {
@@ -3779,8 +3870,17 @@ fn default_repo_name(path: &Path) -> String {
         .unwrap_or_else(|| "default".to_string())
 }
 
-fn indexed_symbol_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedSymbol> {
-    Ok(IndexedSymbol {
+// The containment span stays on the indexed symbol. Keep the coordinates
+// needed for navigation and body reads internal to this query.
+#[derive(Clone)]
+struct SymbolRecord {
+    symbol: IndexedSymbol,
+    navigation: SourceRange,
+    body_rows: (usize, usize),
+}
+
+fn indexed_symbol_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolRecord> {
+    let symbol = IndexedSymbol {
         id: row.get(0)?,
         file_id: row.get(1)?,
         repo: row.get(2)?,
@@ -3797,6 +3897,21 @@ fn indexed_symbol_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedS
         docstring: row.get(13)?,
         source_sha: row.get(14)?,
         partial: row.get(15)?,
+    };
+    let navigation = match row.get::<_, Option<usize>>(16)? {
+        Some(line) => SourceRange {
+            start: RangePoint(line, row.get(17)?),
+            end: RangePoint(line, row.get(18)?),
+        },
+        None => SourceRange {
+            start: RangePoint(symbol.start_row, symbol.start_col),
+            end: RangePoint(symbol.end_row, symbol.end_col),
+        },
+    };
+    Ok(SymbolRecord {
+        symbol,
+        navigation,
+        body_rows: (row.get(19)?, row.get(20)?),
     })
 }
 
@@ -4411,6 +4526,24 @@ fn upsert_file(
             symbol.end_col,
         )
     });
+    // Sparse, additive storage keeps the existing symbol layout compatible
+    // with older readers and avoids extra joins in catalogs without Dart.
+    if parsed
+        .symbols
+        .iter()
+        .any(|s| s.selector.is_some() || s.declaration_rows.is_some())
+    {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS main.dart_ranges (
+               symbol_id INTEGER PRIMARY KEY REFERENCES symbols(id) ON DELETE CASCADE,
+               selector_row INTEGER,
+               selector_col INTEGER,
+               selector_end INTEGER,
+               decl_start INTEGER,
+               decl_end INTEGER
+             );",
+        )?;
+    }
     let qualified = qualify_symbols(&parsed.symbols);
     for (symbol, qualified) in parsed.symbols.into_iter().zip(qualified) {
         conn.execute(
@@ -4432,6 +4565,17 @@ fn upsert_file(
                 symbol.docstring
             ],
         )?;
+        if let Some((first, last)) = symbol.declaration_rows {
+            conn.execute(
+                "INSERT INTO main.dart_ranges(symbol_id, decl_start, decl_end) VALUES (?1, ?2, ?3)",
+                params![conn.last_insert_rowid(), first, last],
+            )?;
+        } else if let Some(selector) = symbol.selector {
+            conn.execute(
+                "INSERT INTO main.dart_ranges(symbol_id, selector_row, selector_col, selector_end) VALUES (?1, ?2, ?3, ?4)",
+                params![conn.last_insert_rowid(), selector.start.0, selector.start.1, selector.end.1],
+            )?;
+        }
     }
 
     for reference in parsed.refs {
@@ -4581,10 +4725,13 @@ fn extract_symbols(
         let mut name_node = None;
         let mut name_capture = None;
         let mut def_node = None;
+        let mut constructor = None;
         let mut kind = None;
         for capture in matched.captures {
             let capture_name = &capture_names[capture.index as usize];
-            if capture_name.ends_with(".name") {
+            if *capture_name == "dart.constructor" {
+                constructor = Some(capture.node);
+            } else if capture_name.ends_with(".name") {
                 name_node = Some(capture.node);
                 name_capture = Some(capture_name.to_string());
             } else if capture_name.ends_with(".def") || *capture_name == "import" {
@@ -4610,6 +4757,8 @@ fn extract_symbols(
                 end_col: node.end_position().column,
                 signature: Some(text),
                 docstring: None,
+                declaration_rows: None,
+                selector: None,
             });
             continue;
         }
@@ -4617,21 +4766,47 @@ fn extract_symbols(
         let Some(node) = def_node else {
             continue;
         };
-        let Some(name_node) = name_node else {
-            continue;
-        };
-        let Some(kind_capture) = name_capture else {
-            continue;
+        let mut selector = None;
+        let mut shares_declaration = false;
+        let (name_node, range_node, kind) = if let Some(signature) = constructor {
+            let Some(ctor) = dart_constructor(signature, node) else {
+                continue;
+            };
+            selector = ctor.selector.map(|token| {
+                let start = token.start_position();
+                SourceRange {
+                    start: RangePoint(start.row, start.column),
+                    end: RangePoint(start.row, token.end_position().column),
+                }
+            });
+            (ctor.name, ctor.range, "method")
+        } else {
+            let (Some(name), Some(kind)) = (name_node, name_capture.as_deref()) else {
+                continue;
+            };
+            let kind = kind.trim_end_matches(".name");
+            let name = if name.kind() == "extension_type_name" {
+                let Some(name) = dart_type_name(name) else {
+                    continue;
+                };
+                name
+            } else {
+                name
+            };
+            let mut range = node;
+            if spec.id == "dart" && kind == "variable" {
+                (range, shares_declaration) = dart_variable_binding(name, node);
+            }
+            (name, range, kind)
         };
         let name = name_node.utf8_text(source).unwrap_or_default().to_string();
-        let kind = kind_capture.trim_end_matches(".name").to_string();
         // Value bindings keep their defining occurrence in find_references:
         // a JSON/YAML key, a Make target, or a variable assignment *is* the
         // hit a "where is X set" search wants, and every assignment is a
         // symbol so tagging them would hide all writes. Only declarations of
         // named entities (functions, types, classes, …) are echo noise.
         if !matches!(
-            kind.as_str(),
+            kind,
             "variable" | "key" | "anchor" | "target" | "property" | "constant"
         ) {
             name_spans.insert((name_node.start_byte(), name_node.end_byte()));
@@ -4643,7 +4818,7 @@ fn extract_symbols(
         // such a wrapper, expand its range upward so the recorded symbol
         // includes the decorator block. signature extraction continues to
         // use the inner node so it remains decorator-free.
-        let range_node = expand_to_decorator_wrapper(spec, node);
+        let range_node = expand_to_decorator_wrapper(spec, range_node);
         let mut start = range_node.start_position();
         // ponytail: Rust is the one grammar that puts outer attributes
         // (`#[derive]`, `#[test]`, …) as preceding *siblings* rather than in
@@ -4660,13 +4835,27 @@ fn extract_symbols(
             start = sibling.start_position();
             previous = sibling.prev_named_sibling();
         }
-        let signature = first_line(node, source);
+        let signature = first_line(if shares_declaration { range_node } else { node }, source);
+        let doc_node = if selector.is_some() || shares_declaration {
+            range_node
+        } else {
+            node
+        };
         // Leading-comment docstrings are scanned from the first line the
         // symbol owns (decorators/attributes included), so a `///` block above
         // a `#[derive]` still attaches to the struct below it.
-        let docstring = extract_docstring(spec, node, start.row, source, &lines);
+        // A binding can have its own docs inside a multiline declaration.
+        // Otherwise it inherits the comment above the shared keyword.
+        let docstring =
+            extract_docstring(spec, doc_node, start.row, source, &lines).or_else(|| {
+                if shares_declaration {
+                    extract_docstring(spec, node, node.start_position().row, source, &lines)
+                } else {
+                    None
+                }
+            });
         symbols.push(ExtractedSymbol {
-            kind,
+            kind: kind.to_string(),
             name,
             start_row: start.row,
             start_col: start.column,
@@ -4674,6 +4863,9 @@ fn extract_symbols(
             end_col: range_node.end_position().column,
             signature,
             docstring,
+            declaration_rows: shares_declaration
+                .then(|| (node.start_position().row, node.end_position().row)),
+            selector,
         });
     }
     Ok((symbols, name_spans))
@@ -4763,6 +4955,14 @@ fn classify_reference(node: Node<'_>) -> &'static str {
         && parent
             .child_by_field_name("name")
             .is_some_and(|name| name.id() == node.id())
+        // Dart value bindings (`const`/`final` top-level or `static final`
+        // fields, and the first local in `final a = 1, b = 2;`) carry a `name`
+        // field on `*_declaration` nodes; keep them visible by default like
+        // other value bindings.
+        && !matches!(
+            parent.kind(),
+            "static_final_declaration" | "initialized_variable_declaration"
+        )
         && matches!(
             parent.kind(),
             kind if kind.contains("declaration")
@@ -4776,14 +4976,22 @@ fn classify_reference(node: Node<'_>) -> &'static str {
     let mut current = Some(node);
     while let Some(item) = current {
         let kind = item.kind();
-        if kind.contains("import") || kind.contains("use_declaration") {
+        if kind.contains("import")
+            || kind.contains("use_declaration")
+            || matches!(
+                kind,
+                "library_export" | "part_directive" | "part_of_directive"
+            )
+        {
             return "import";
         }
         // Java `method_invocation` / C# `invocation_expression` are calls too.
         if kind.contains("call") || kind.contains("invocation") || kind == "command" {
             return "call";
         }
-        if kind.contains("type") || kind.contains("annotation") {
+        if (kind.contains("type") && kind != "extension_type_declaration")
+            || kind.contains("annotation")
+        {
             return "type-ref";
         }
         if kind.contains("assignment") || kind.contains("declarator") {
@@ -4874,6 +5082,53 @@ fn extract_docstring(
         }
         if !content.is_empty() {
             return Some(content);
+        }
+    }
+
+    if spec.id == "dart"
+        && source[..node.start_byte()]
+            .trim_ascii_end()
+            .ends_with(b"*/")
+    {
+        // Walking to the preceding named sibling costs more for late nodes.
+        // Only pay for that walk when the source ends in a block comment.
+        // The comment may precede a member wrapper around the method node.
+        let declaration = node
+            .parent()
+            .filter(|parent| parent.kind() == "member_declaration")
+            .unwrap_or(node);
+        if let Some(comment) = declaration
+            .prev_named_sibling()
+            .filter(|sibling| sibling.kind() == "documentation_comment")
+            && let Ok(text) = comment.utf8_text(source)
+            && let Some(block) = text
+                .strip_prefix("/**")
+                .and_then(|text| text.strip_suffix("*/"))
+        {
+            let doc = block
+                .lines()
+                .map(|line| {
+                    let line = line.trim();
+                    line.strip_prefix('*').unwrap_or(line).trim_start()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Some(doc.trim().to_string());
+        }
+    }
+
+    if spec.id == "dart"
+        && matches!(
+            node.kind(),
+            "primary_constructor" | "extension_type_representation" | "formal_parameter"
+        )
+    {
+        // A symbol in a type header may share the type's source line.
+        // A standalone leading comment belongs to that type.
+        let start = node.start_byte();
+        let line_start = start - node.start_position().column;
+        if !source[line_start..start].trim_ascii().is_empty() {
+            return None;
         }
     }
 
@@ -5192,6 +5447,8 @@ fn elide_body(body: String, max_lines: Option<usize>) -> String {
     parts.join("\n")
 }
 
+type OutlineBodies<'a> = HashMap<(&'a str, &'a str, &'a SourceRange), (usize, usize)>;
+
 /// Walk an outline tree and inline the source body of every node whose name
 /// is in `wanted`. Recurses into children so nested symbols (methods, etc.)
 /// at the requested depth are covered too. The file is read once and sliced
@@ -5203,7 +5460,7 @@ fn elide_body(body: String, max_lines: Option<usize>) -> String {
 /// bodies for the file.
 fn attach_outline_bodies_verified(
     symbols: &mut [OutlineSymbol],
-    wanted: &HashSet<&str>,
+    wanted: &OutlineBodies<'_>,
     path: &Path,
     expected_sha: &str,
     max_body_lines: Option<usize>,
@@ -5216,16 +5473,17 @@ fn attach_outline_bodies_verified(
 
 fn attach_outline_bodies_from_lines(
     symbols: &mut [OutlineSymbol],
-    wanted: &HashSet<&str>,
+    wanted: &OutlineBodies<'_>,
     lines: &[String],
     path: &Path,
     max_body_lines: Option<usize>,
 ) -> Result<()> {
     for symbol in symbols.iter_mut() {
-        if wanted.contains(symbol.name.as_str())
-            && let Some(range) = &symbol.range
+        if let Some(range) = &symbol.range
+            && let Some(&(start, end)) =
+                wanted.get(&(symbol.name.as_str(), symbol.kind.as_str(), range))
         {
-            let body = slice_source_lines(lines, range.start.0, range.end.0, 0, path)?;
+            let body = slice_source_lines(lines, start, end, 0, path)?;
             symbol.body = Some(elide_body(body, max_body_lines));
         }
         if !symbol.children.is_empty() {
@@ -5407,12 +5665,15 @@ fn relocate_symbol_range(
     let mut best: Option<(usize, (usize, usize))> = None;
     let mut tied = false;
     for candidate in pool {
-        let cand_mid = (candidate.start_row + candidate.end_row) / 2;
+        let rows = candidate
+            .declaration_rows
+            .unwrap_or((candidate.start_row, candidate.end_row));
+        let cand_mid = (rows.0 + rows.1) / 2;
         let dist = cand_mid.abs_diff(stale_mid);
         match best {
-            None => best = Some((dist, (candidate.start_row, candidate.end_row))),
+            None => best = Some((dist, rows)),
             Some((bd, _)) if dist < bd => {
-                best = Some((dist, (candidate.start_row, candidate.end_row)));
+                best = Some((dist, rows));
                 tied = false;
             }
             Some((bd, _)) if dist == bd => tied = true,
@@ -5760,6 +6021,7 @@ fn looks_like_test_path(path: &str) -> bool {
         || (file_name.starts_with("test_") && file_name.ends_with(".py"))
         || file_name.ends_with("_test.go")
         || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_test.dart")
         || file_name.ends_with(".spec.ts")
         || file_name.ends_with(".test.ts")
         || file_name.ends_with(".spec.tsx")
@@ -5776,6 +6038,7 @@ fn looks_like_test_path(path: &str) -> bool {
 /// dependency caches, framework build output, and our own local tool state.
 const WATCH_IGNORED_DIR_COMPONENTS: &[&str] = &[
     ".cache",
+    ".dart_tool",
     ".git",
     ".logs",
     ".next",
@@ -6199,18 +6462,19 @@ fn run_watch_event_loop(
 }
 
 fn build_outline(
-    symbols: &[IndexedSymbol],
+    symbols: &[SymbolRecord],
     depth: usize,
     include_signatures: bool,
     include_docstrings: bool,
 ) -> Vec<OutlineSymbol> {
     fn build_node(
-        symbol: &IndexedSymbol,
-        children: &[IndexedSymbol],
+        record: &SymbolRecord,
+        children: &[SymbolRecord],
         depth: usize,
         include_signatures: bool,
         include_docstrings: bool,
     ) -> OutlineSymbol {
+        let symbol = &record.symbol;
         OutlineSymbol {
             kind: symbol.kind.clone(),
             name: symbol.name.clone(),
@@ -6220,10 +6484,7 @@ fn build_outline(
             docstring: include_docstrings
                 .then(|| symbol.docstring.clone())
                 .flatten(),
-            range: Some(SourceRange {
-                start: RangePoint(symbol.start_row, symbol.start_col),
-                end: RangePoint(symbol.end_row, symbol.end_col),
-            }),
+            range: Some(record.navigation.clone()),
             body: None,
             body_unavailable: None,
             children: if depth > 1 {
@@ -6244,12 +6505,12 @@ fn build_outline(
             && (outer.end_row, outer.end_col) >= (inner.end_row, inner.end_col)
             && (outer.start_row, outer.start_col) != (inner.start_row, inner.start_col)
     }
-    let mut direct_children: Vec<Vec<IndexedSymbol>> = vec![Vec::new(); symbols.len()];
+    let mut direct_children: Vec<Vec<SymbolRecord>> = vec![Vec::new(); symbols.len()];
     let mut root_indices = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
     for (index, symbol) in symbols.iter().enumerate() {
         while let Some(&top) = stack.last() {
-            if encloses(&symbols[top], symbol) {
+            if encloses(&symbols[top].symbol, &symbol.symbol) {
                 break;
             }
             stack.pop();
@@ -7104,6 +7365,11 @@ mod tests {
         ));
         assert!(!watch_path_is_relevant(
             &repo.join("node_modules/pkg/index.js"),
+            &db_dir,
+            &workspaces
+        ));
+        assert!(!watch_path_is_relevant(
+            &repo.join(".dart_tool/generated/model.dart"),
             &db_dir,
             &workspaces
         ));
@@ -8753,6 +9019,8 @@ def d():\n    \"\"\"Doc.\"\"\"\n    return 1\n\ndef r():\n    r\"\"\"Raw doc.\"\
                 end_col: range.3,
                 signature: None,
                 docstring: None,
+                declaration_rows: None,
+                selector: None,
             }
         }
         // Start-sorted, properly nested: imports, two classes with methods,

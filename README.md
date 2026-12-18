@@ -10,7 +10,7 @@
 - Lets you query symbols, file outlines, references, and raw tree-sitter patterns.
 - Supports multiple repos in one catalog with per-query `--repo` filters.
 - Supports Python, JavaScript/TypeScript/TSX, HTML, CSS/SCSS, Rust, Go, Java,
-  Kotlin, Swift, C/C++/C#, PHP, Ruby, Bash, SQL, Makefiles, JSON, YAML, and Markdown.
+  Kotlin, Dart, Swift, C/C++/C#, PHP, Ruby, Bash, SQL, Makefiles, JSON, YAML, and Markdown.
 - Can serve the same primitives over MCP or HTTP.
 
 SQL files (`.sql`, case-insensitive) use the
@@ -682,6 +682,13 @@ byte offsets** (tree-sitter's convention, not character counts — they differ o
 lines containing non-ASCII text) and end coordinates follow tree-sitter's
 exclusive-end convention. The `col` input of `enclosing_symbol` uses the same
 byte convention.
+
+For a Dart primary constructor with a separate `this` member, `range` points to
+the header selector or opening parenthesis. Body retrieval and replacement
+target the `this` member. For a comma-separated Dart declaration, each binding
+owns its initializer. Body retrieval returns the full declaration, and
+`replace_symbol` rejects edits to a single binding to protect its siblings.
+
 `list_file_outline` omits `import`/`use` rows by default; pass
 `include_imports: true` to include them.
 When `include_bodies_for` names a symbol whose source cannot be read or no

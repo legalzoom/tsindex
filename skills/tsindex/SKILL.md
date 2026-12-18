@@ -111,7 +111,7 @@ to tsindex tools.
 ## Stale Or Missing Results
 
 Do not treat an empty language result as proof that tsindex cannot parse the
-language. tsindex supports C#, Kotlin, Swift, Ruby, SCSS, C, and C++ in addition
+language. tsindex supports C#, Kotlin, Dart, Swift, Ruby, SCSS, C, and C++ in addition
 to TS/JS/Python/Go/Java/Bash. Empty results in a repo that clearly contains
 that language usually mean the index is stale or was built with a language
 filter.

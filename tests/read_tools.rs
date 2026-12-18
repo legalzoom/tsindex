@@ -367,6 +367,13 @@ fn find_references_excludes_declarations_in_every_language() -> Result<()> {
             0,
         ),
         (
+            "dart",
+            "a.dart",
+            "class Foo {}\nFoo make() => Foo();\n",
+            "Foo",
+            0,
+        ),
+        (
             "swift",
             "A.swift",
             "struct Foo {}\nfunc make() -> Foo { return Foo() }\n",

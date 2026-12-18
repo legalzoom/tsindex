@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Result, anyhow};
-use tree_sitter::{Language, Parser, Query};
+use tree_sitter::{Language, Node, Parser, Query};
 
 #[derive(Clone)]
 pub struct LanguageSpec {
@@ -134,6 +134,7 @@ pub fn detect_language_from_file(root: &Path, path: &Path) -> Result<Option<&'st
                 | ".next"
                 | ".turbo"
                 | ".parcel-cache"
+                | ".dart_tool"
         ) {
             return Ok(None);
         }
@@ -183,19 +184,18 @@ pub fn detect_language_from_file(root: &Path, path: &Path) -> Result<Option<&'st
 /// pulling a whole (potentially huge) file into memory just to look at line 1.
 const SHEBANG_PROBE_BYTES: usize = 256;
 
-/// Extract the shebang line from `path` as lowercased ASCII bytes, or `None`
+/// Extract the shebang line from `path` as raw bytes, or `None`
 /// when the file can't be read, doesn't start with `#!`, or is otherwise not a
 /// shebang script. Reading is bounded to [`SHEBANG_PROBE_BYTES`] and done on
-/// raw bytes so invalid UTF-8 never trips detection — a shebang is pure ASCII,
-/// so a byte-substring match is exact and encoding-agnostic. Lowercasing once
-/// here keeps the match case-insensitive (`#!/usr/bin/env SH` counts as sh).
+/// raw bytes so invalid UTF-8 never trips detection. Preserve the case of
+/// options such as `env -S` while matching interpreter names case-insensitively.
 fn read_shebang_line(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
 
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = vec![0_u8; SHEBANG_PROBE_BYTES];
     let read = file.read(&mut buf).ok()?;
-    let mut line = buf[..read]
+    let line = buf[..read]
         .split(|byte| *byte == b'\n')
         .next()
         .unwrap_or_default()
@@ -203,18 +203,22 @@ fn read_shebang_line(path: &Path) -> Option<Vec<u8>> {
     if !line.starts_with(b"#!") {
         return None;
     }
-    line.make_ascii_lowercase();
     Some(line)
 }
 
-/// The language a shebang line points at, matched case-insensitively on
-/// lowercased bytes. Shared by `detect_shebang_language` (extensionless files)
+/// The language a shebang line points at, with case-insensitive interpreter
+/// matching. Shared by `detect_shebang_language` (extensionless files)
 /// and `has_matching_shebang` (detection confirmation in `detect.rs`) so the
 /// two paths can't drift. `env sh` (POSIX shell) counts as bash, matching how
 /// shells are used in the wild.
 pub(crate) fn language_for_shebang_line(line: &[u8]) -> Option<&'static str> {
-    let contains = |needle: &[u8]| line.windows(needle.len()).any(|window| window == needle);
-    if contains(b"python") {
+    let contains = |needle: &[u8]| {
+        line.windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    };
+    if dart_shebang(line) {
+        Some("dart")
+    } else if contains(b"python") {
         Some("python")
     } else if contains(b"ruby") {
         Some("ruby")
@@ -233,6 +237,77 @@ pub(crate) fn language_for_shebang_line(line: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn dart_shebang(line: &[u8]) -> bool {
+    fn executable(command: &[u8]) -> &[u8] {
+        command
+            .rsplit(|byte| *byte == b'/')
+            .next()
+            .unwrap_or(command)
+    }
+
+    let Some(line) = line.strip_prefix(b"#!") else {
+        return false;
+    };
+    let mut words = line
+        .split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty());
+    // Inspect the executable before other language heuristics inspect its
+    // arguments. A shell script path may contain "dart", and a Dart script
+    // path may itself mention a different interpreter.
+    let is_dart = |command| executable(command).eq_ignore_ascii_case(b"dart");
+    let Some(launcher) = words.next() else {
+        return false;
+    };
+    if !executable(launcher).eq_ignore_ascii_case(b"env") {
+        return is_dart(launcher);
+    }
+    // An attached split string can itself start with options, e.g.
+    // `-S-C./packages/dart python3`. Reprocess that suffix as an env word.
+    let mut pending = None;
+    while let Some(word) = pending.take().or_else(|| words.next()) {
+        match word {
+            b"--split-string" | b"--ignore-environment" => {}
+            // Options that consume the following token must skip it even
+            // when its value happens to be "dart".
+            b"--unset" | b"--chdir" | b"--argv0" => {
+                words.next();
+            }
+            b"--" => return words.next().is_some_and(is_dart),
+            [b'-', flags @ ..] if !flags.starts_with(b"-") => {
+                // Short flags can be clustered. In `-iC./packages/dart` the
+                // entire suffix after C is a directory, never the command.
+                let mut flags = flags.iter();
+                while let Some(flag) = flags.next() {
+                    match flag {
+                        b'i' | b'v' | b'0' => continue,
+                        b'C' | b'u' | b'a' if flags.len() == 0 => {
+                            words.next();
+                        }
+                        b'S' if flags.len() > 0 => pending = Some(flags.as_slice()),
+                        _ => {}
+                    }
+                    break;
+                }
+            }
+            _ => {
+                if let Some(first) = word.strip_prefix(b"--split-string=") {
+                    pending = Some(first);
+                    continue;
+                }
+                if word.starts_with(b"--unset=")
+                    || word.starts_with(b"--chdir=")
+                    || word.starts_with(b"--argv0=")
+                    || (!word.starts_with(b"-") && word.contains(&b'='))
+                {
+                    continue;
+                }
+                return is_dart(word);
+            }
+        }
+    }
+    false
+}
+
 fn detect_shebang_language(path: &Path) -> Result<Option<&'static str>> {
     Ok(read_shebang_line(path)
         .as_deref()
@@ -249,6 +324,156 @@ pub(crate) fn shebang_matches(path: &Path, language: &str) -> bool {
         .as_deref()
         .and_then(language_for_shebang_line)
         .is_some_and(|detected| detected == language)
+}
+
+pub(crate) fn dart_type_name(node: Node<'_>) -> Option<Node<'_>> {
+    // The extension type name wrapper also contains its optional constructor
+    // suffix. Only the first identifier names the type.
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| child.kind() == "identifier")
+}
+
+pub(crate) fn dart_variable_binding<'tree>(
+    name_node: Node<'tree>,
+    declaration: Node<'tree>,
+) -> (Node<'tree>, bool) {
+    let Some(parent) = name_node.parent() else {
+        return (declaration, false);
+    };
+    let (binding, list, item_kind) = match parent.kind() {
+        "static_final_declaration" => (parent, parent.parent(), "static_final_declaration"),
+        "initialized_identifier" => (parent, parent.parent(), "initialized_identifier"),
+        "identifier_list" => (name_node, Some(parent), "identifier"),
+        _ => return (declaration, false),
+    };
+    let Some(list) = list else {
+        return (declaration, false);
+    };
+    let mut cursor = list.walk();
+    let shared = list
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == item_kind)
+        .nth(1)
+        .is_some();
+    if shared {
+        (binding, true)
+    } else {
+        (declaration, false)
+    }
+}
+
+fn dart_primary_constructor_body<'tree>(owner: Node<'tree>) -> Option<Node<'tree>> {
+    let body = owner.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    for member in body.named_children(&mut cursor) {
+        if member.kind() != "member_declaration" {
+            continue;
+        }
+        let mut member_cursor = member.walk();
+        for child in member.named_children(&mut member_cursor) {
+            if child.kind() == "method_declaration"
+                && let Some(signature) = child.child_by_field_name("signature")
+            {
+                let mut sig_cursor = signature.walk();
+                if signature
+                    .named_children(&mut sig_cursor)
+                    .any(|node| node.kind() == "primary_constructor_body_signature")
+                {
+                    return Some(child);
+                }
+            } else if child.kind() == "declaration" {
+                let mut decl_cursor = child.walk();
+                if child
+                    .named_children(&mut decl_cursor)
+                    .any(|node| node.kind() == "primary_constructor_body_signature")
+                {
+                    return Some(member);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) struct DartConstructor<'tree> {
+    pub name: Node<'tree>,
+    pub range: Node<'tree>,
+    pub selector: Option<Node<'tree>>,
+}
+
+pub(crate) fn dart_constructor<'tree>(
+    signature: Node<'tree>,
+    declaration: Node<'tree>,
+) -> Option<DartConstructor<'tree>> {
+    let mut cursor = signature.walk();
+    let in_header = matches!(
+        signature.kind(),
+        "primary_constructor" | "extension_type_representation"
+    );
+    if !in_header
+        && let Some(name) = signature
+            .children_by_field_name("name", &mut cursor)
+            .filter(|child| child.kind() == "identifier")
+            .last()
+    {
+        // The grammar also gives some untyped methods this signature shape.
+        // Keep names written in the member, even when it cannot have a
+        // constructor. An explicit C.new uses C's occurrence in the member.
+        return Some(DartConstructor {
+            name,
+            range: declaration,
+            selector: None,
+        });
+    }
+
+    let mut owner = signature.parent()?;
+    while !matches!(
+        owner.kind(),
+        "class_declaration"
+            | "enum_declaration"
+            | "extension_type_declaration"
+            | "extension_declaration"
+    ) {
+        owner = owner.parent()?;
+    }
+    let owner_name = owner.child_by_field_name("name");
+    // For a header constructor, the grammar stores the selector separately
+    // from the owner name. An omitted selector takes the owner's name.
+    let suffix = if signature.kind() == "extension_type_representation" {
+        let type_name = owner_name?;
+        let mut cursor = type_name.walk();
+        type_name
+            .children(&mut cursor)
+            .filter(|child| matches!(child.kind(), "identifier" | "new"))
+            .nth(1)
+    } else {
+        signature.children_by_field_name("name", &mut cursor).last()
+    };
+    let named = suffix.filter(|node| node.kind() == "identifier");
+    let name = match named.or(owner_name) {
+        Some(node) if node.kind() == "extension_type_name" => dart_type_name(node)?,
+        node => node?,
+    };
+    if !in_header {
+        return Some(DartConstructor {
+            name,
+            range: declaration,
+            selector: None,
+        });
+    }
+    // The selector and a separate `this` member are disjoint. Never span
+    // the intervening fields or methods just to include both locations.
+    let parameters = signature
+        .child_by_field_name("parameters")
+        .unwrap_or(signature);
+    let selector = suffix.or_else(|| parameters.child(0))?;
+    let body = dart_primary_constructor_body(owner);
+    Some(DartConstructor {
+        name,
+        range: body.unwrap_or(selector),
+        selector: body.map(|_| selector),
+    })
 }
 
 pub fn all_languages() -> Vec<LanguageSpec> {
@@ -510,6 +735,81 @@ pub fn all_languages() -> Vec<LanguageSpec> {
             "#,
             ref_query: r#"
                 (identifier) @ref
+            "#,
+            decorator_wrappers: &[],
+        },
+        LanguageSpec {
+            id: "dart",
+            manifests: &["pubspec.yaml"],
+            extensions: &["dart"],
+            comment_prefixes: &["//", "/*", "*"],
+            language: || tree_sitter_dart::LANGUAGE.into(),
+            symbol_query: r#"
+                (library_import) @import
+                (library_export) @import
+                (part_directive) @import
+                (part_of_directive) @import
+                (library_name (dotted_identifier_list) @namespace.name) @namespace.def
+                (class_declaration name: (identifier) @class.name) @class.def
+                (class_declaration (mixin_application_class (identifier) @class.name)) @class.def
+                (mixin_declaration name: (identifier) @mixin.name) @mixin.def
+                (enum_declaration name: (identifier) @enum.name) @enum.def
+                (enum_entry name: (identifier) @constant.name) @constant.def
+                (extension_declaration name: (identifier) @extension.name) @extension.def
+                (extension_type_declaration name: (extension_type_name) @type.name) @type.def
+                (extension_type_declaration name: (identifier) @type.name) @type.def
+                (extension_type_representation name: (identifier) @variable.name) @variable.def
+                (extension_type_representation
+                    (optional_formal_parameters [
+                        (formal_parameter name: (identifier) @variable.name)
+                        (formal_parameter !name (identifier) @variable.name)
+                    ] @variable.def))
+                (extension_type_representation) @dart.constructor @method.def
+                (type_alias (type_identifier) @type.name) @type.def
+                (function_declaration signature: (function_signature name: (identifier) @function.name)) @function.def
+                (getter_declaration signature: (getter_signature name: (identifier) @function.name)) @function.def
+                (setter_declaration signature: (setter_signature name: (identifier) @function.name)) @function.def
+                (external_function_declaration signature: (function_signature name: (identifier) @function.name)) @function.def
+                (external_getter_declaration signature: (getter_signature name: (identifier) @function.name)) @function.def
+                (external_setter_declaration signature: (setter_signature name: (identifier) @function.name)) @function.def
+                (local_function_declaration (function_signature name: (identifier) @function.name)) @function.def
+                (top_level_variable_declaration (static_final_declaration_list (static_final_declaration name: (identifier) @variable.name))) @variable.def
+                (top_level_variable_declaration (initialized_identifier_list (initialized_identifier name: (identifier) @variable.name))) @variable.def
+                (external_variable_declaration (identifier_list (identifier) @variable.name)) @variable.def
+                (method_declaration signature: (method_signature (function_signature name: (identifier) @method.name))) @method.def
+                (method_declaration signature: (method_signature (getter_signature name: (identifier) @method.name))) @method.def
+                (method_declaration signature: (method_signature (setter_signature name: (identifier) @method.name))) @method.def
+                (method_declaration signature: (method_signature (operator_signature operator: _ @method.name))) @method.def
+                (member_declaration (declaration (function_signature name: (identifier) @method.name))) @method.def
+                (member_declaration (declaration (getter_signature name: (identifier) @method.name))) @method.def
+                (member_declaration (declaration (setter_signature name: (identifier) @method.name))) @method.def
+                (member_declaration (declaration (operator_signature operator: _ @method.name))) @method.def
+                (method_declaration signature: (method_signature [
+                    (constructor_signature)
+                    (factory_constructor_signature)
+                ] @dart.constructor)) @method.def
+                (member_declaration (declaration [
+                    (constructor_signature)
+                    (constant_constructor_signature)
+                    (factory_constructor_signature)
+                    (redirecting_factory_constructor_signature)
+                ] @dart.constructor)) @method.def
+                (primary_constructor) @dart.constructor @method.def
+                (primary_constructor parameters: (formal_parameter_list
+                    (formal_parameter ["var" "final"] name: (identifier) @variable.name) @variable.def))
+                (primary_constructor parameters: (formal_parameter_list
+                    (optional_formal_parameters
+                        (formal_parameter ["var" "final"] name: (identifier) @variable.name) @variable.def)))
+                (member_declaration (declaration (static_final_declaration_list (static_final_declaration name: (identifier) @variable.name)))) @variable.def
+                (member_declaration (declaration (initialized_identifier_list (initialized_identifier name: (identifier) @variable.name)))) @variable.def
+                (member_declaration (declaration (identifier_list (identifier) @variable.name))) @variable.def
+            "#,
+            ref_query: r#"
+                (identifier) @ref
+                (type_identifier) @ref
+                (identifier_dollar_escaped) @ref
+                (library_name (dotted_identifier_list) @ref)
+                (part_of_directive (dotted_identifier_list) @ref)
             "#,
             decorator_wrappers: &[],
         },
@@ -825,6 +1125,234 @@ mod tests {
         let q1 = spec.ref_query().unwrap();
         let q2 = spec.ref_query().unwrap();
         assert!(Arc::ptr_eq(&q1, &q2));
+    }
+}
+
+#[cfg(test)]
+mod dart_smoke {
+    use super::*;
+    use std::path::Path;
+    use streaming_iterator::StreamingIterator;
+    use tree_sitter::QueryCursor;
+
+    fn captures(
+        query_for: fn(&LanguageSpec) -> Result<Arc<Query>>,
+        src: &[u8],
+    ) -> Vec<(String, String)> {
+        let spec = lookup_language("dart").unwrap();
+        let query = query_for(&spec).unwrap();
+        let capture_names = query.capture_names();
+        let mut parser = spec.parser().unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        assert!(
+            !tree.root_node().has_error(),
+            "parse error in dart fixture: {}",
+            tree.root_node().to_sexp()
+        );
+        let mut cursor = QueryCursor::new();
+        let mut values = Vec::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), src);
+        while let Some(query_match) = matches.next() {
+            for capture in query_match.captures {
+                values.push((
+                    capture_names[capture.index as usize].to_string(),
+                    capture.node.utf8_text(src).unwrap().to_string(),
+                ));
+            }
+        }
+        values
+    }
+
+    #[test]
+    fn registered_for_dart_packages_source_files_and_shebangs() {
+        let spec = lookup_language("dart").unwrap();
+        assert_eq!(spec.manifests, &["pubspec.yaml"]);
+        assert_eq!(spec.extensions, &["dart"]);
+        assert_eq!(languages_for_manifest("pubspec.yaml"), vec!["dart"]);
+        assert_eq!(
+            detect_language_from_file(Path::new("/repo"), Path::new("/repo/lib/app.dart")).unwrap(),
+            Some("dart")
+        );
+        assert_eq!(
+            detect_language_from_file(
+                Path::new("/repo"),
+                Path::new("/repo/.dart_tool/generated.dart")
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            language_for_shebang_line(b"#!/usr/bin/env dart"),
+            Some("dart")
+        );
+        for (line, expected) in [
+            ("#!/usr/bin/dart", Some("dart")),
+            ("#!/usr/bin/env -S dart run node.dart", Some("dart")),
+            ("#!/usr/bin/env -S -i MODE=test dart", Some("dart")),
+            ("#!/usr/bin/env -Sdart", Some("dart")),
+            ("#!/usr/bin/env --split-string=dart", Some("dart")),
+            ("#!/usr/bin/env -S -u dart python", Some("python")),
+            ("#!/usr/bin/env -S -udart python3", Some("python")),
+            (
+                "#!/usr/bin/env -S -C ./packages/dart python3",
+                Some("python"),
+            ),
+            (
+                "#!/usr/bin/env -S -C./packages/dart python3",
+                Some("python"),
+            ),
+            ("#!/usr/bin/env -S -C./packages/python dart", Some("dart")),
+            ("#!/usr/bin/env -S-C./packages/dart python3", Some("python")),
+            (
+                "#!/usr/bin/env --split-string=-C./python dart",
+                Some("dart"),
+            ),
+            (
+                "#!/usr/bin/env -S -iC./packages/dart python3",
+                Some("python"),
+            ),
+            ("#!/usr/bin/env -S -iC ./packages/python dart", Some("dart")),
+            ("#!/usr/bin/env -S -iuFOO dart", Some("dart")),
+            ("#!/usr/bin/env -S MODE=dart dartboard", None),
+            ("#!/bin/sh /dart-task", Some("bash")),
+            ("#!/usr/bin/env dartboard", None),
+            ("#!/opt/dart-sdk/bin/dartfmt", None),
+            ("#!/usr/bin/standard", None),
+        ] {
+            assert_eq!(
+                language_for_shebang_line(line.as_bytes()),
+                expected,
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn captures_dart_symbols_and_references() {
+        let src = br#"library app.orders;
+
+import 'dart:async';
+export 'src/models.dart';
+part 'orders.g.dart';
+
+typedef OrderId = String;
+typedef int CompareOrders(Order a, Order b);
+
+const int defaultLimit = 50;
+final String apiVersion = 'v1';
+
+mixin Auditable {
+  String get auditTag;
+}
+
+enum OrderStatus {
+  pending(0),
+  done(1);
+
+  const OrderStatus(this.code);
+  final int code;
+}
+
+extension OrderExt on Order {
+  bool get isReady => id.isNotEmpty;
+}
+
+extension type const UserId(int raw) implements int {
+  bool get isValid => raw > 0;
+}
+
+sealed class BaseOrder {
+  OrderId get id;
+}
+
+class Order extends BaseOrder with Auditable {
+  Order(this.id);
+  const Order.empty() : id = '';
+  factory Order.fromJson(Map<String, dynamic> json) => Order(json['id'] as String);
+  factory Order.redirect(OrderId id) = _ConcreteOrder.create;
+
+  @override
+  final OrderId id;
+
+  @override
+  String get auditTag => 'order:$id';
+
+  set label(String value) {}
+
+  Order operator +(Order other) => Order('$id+${other.id}');
+
+  String summarize() {
+    String helper() => id;
+    return helper();
+  }
+}
+
+class Combined = BaseOrder with Auditable;
+
+Order createOrder(OrderId id) => Order(id);
+"#;
+
+        let symbols = captures(LanguageSpec::symbol_query, src);
+        let names: Vec<(String, String)> = symbols
+            .iter()
+            .filter(|(k, _)| k.ends_with(".name"))
+            .cloned()
+            .collect();
+
+        for (capture, expected) in [
+            ("namespace.name", "app.orders"),
+            ("type.name", "OrderId"),
+            ("type.name", "CompareOrders"),
+            ("variable.name", "defaultLimit"),
+            ("variable.name", "apiVersion"),
+            ("mixin.name", "Auditable"),
+            ("method.name", "auditTag"),
+            ("enum.name", "OrderStatus"),
+            ("constant.name", "pending"),
+            ("constant.name", "done"),
+            ("variable.name", "code"),
+            ("extension.name", "OrderExt"),
+            ("method.name", "isReady"),
+            ("type.name", "UserId"),
+            ("variable.name", "raw"),
+            ("method.name", "isValid"),
+            ("class.name", "BaseOrder"),
+            ("class.name", "Order"),
+            ("variable.name", "id"),
+            ("method.name", "label"),
+            ("method.name", "+"),
+            ("method.name", "summarize"),
+            ("function.name", "helper"),
+            ("class.name", "Combined"),
+            ("function.name", "createOrder"),
+        ] {
+            assert!(
+                names.iter().any(|(c, n)| c == capture && n == expected),
+                "missing ({capture}, {expected}) in {names:?}"
+            );
+        }
+
+        let imports: Vec<&str> = symbols
+            .iter()
+            .filter(|(k, _)| k == "import")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(imports.len(), 3, "expected import/export/part: {imports:?}");
+
+        let refs = captures(LanguageSpec::ref_query, src);
+        assert!(
+            refs.iter().filter(|(_, v)| v == "OrderId").count() >= 4,
+            "missing OrderId refs: {refs:?}"
+        );
+        // String interpolation `$id` should capture `id` without `$`.
+        assert!(
+            refs.iter().filter(|(_, v)| v == "id").count() >= 4,
+            "missing interpolated id refs: {refs:?}"
+        );
+        assert!(
+            !refs.iter().any(|(_, v)| v.starts_with('$')),
+            "dollar prefix should not appear in refs: {refs:?}"
+        );
     }
 }
 

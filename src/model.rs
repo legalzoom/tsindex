@@ -68,10 +68,10 @@ pub(crate) fn truncation_warning(
     ))
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Hash)]
 pub struct RangePoint(pub usize, pub usize);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourceRange {
     pub start: RangePoint,
     pub end: RangePoint,

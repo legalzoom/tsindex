@@ -15,3 +15,5 @@ dist/
 *.pfx
 *.jsonl
 /scripts/
+__pycache__/
+*.py[cod]

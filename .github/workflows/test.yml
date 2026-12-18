@@ -2,8 +2,15 @@ name: Test
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
+
+concurrency:
+  # A title edit and a push can check the same PR. Let the latest run report
+  # the required checks, while each push to main gets its own run.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -70,11 +77,33 @@ jobs:
     name: fmt, clippy, audit
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Check package version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m unittest discover -s tools -p 'test_*.py'
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # Re-runs reuse their original event payload, which may have an old title.
+            if ! pr_title="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.title // empty')" || [ -z "$pr_title" ]; then
+              echo "::error::Could not read the current PR title. Re-run this check."
+              exit 1
+            fi
+            python3 tools/version.py check --base "$BASE_SHA" --title="$pr_title"
+          else
+            python3 tools/version.py check --sync-only
+          fi
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
       - name: Cache dependencies and build artifacts

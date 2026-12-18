@@ -13,7 +13,13 @@ cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked
 bash skills/tsindex/scripts/test-start-tsindex.sh
+python3 -m unittest discover -s tools -p 'test_*.py'
+python3 tools/version.py check --base origin/main --title "<PR title>"
 ```
+
+Pull requests must use a Conventional Commit title and apply the matching
+Semantic Versioning bump (`<type>!:` for major, `feat:` for minor, other
+types for patch) via `python3 tools/version.py bump --title "<PR title>" --base origin/main`.
 
 CI also scans for credentials and dependency advisories. Update
 `THIRD_PARTY_NOTICES.md` when changing locked dependencies, preserving their

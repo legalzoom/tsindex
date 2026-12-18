@@ -263,23 +263,34 @@ fn dart_shebang(line: &[u8]) -> bool {
     }
     while let Some(word) = words.next() {
         match word {
-            b"-S" | b"--split-string" | b"-i" | b"--ignore-environment" => {}
+            b"--split-string" | b"--ignore-environment" => {}
             // Options that consume the following token must skip it even
             // when its value happens to be "dart".
-            b"-u" | b"--unset" | b"-C" | b"--chdir" | b"--argv0" => {
+            b"--unset" | b"--chdir" | b"--argv0" => {
                 words.next();
             }
             b"--" => return words.next().is_some_and(is_dart),
+            [b'-', flags @ ..] if !flags.starts_with(b"-") => {
+                // Short flags can be clustered. In `-iC./packages/dart` the
+                // entire suffix after C is a directory, never the command.
+                let mut flags = flags.iter();
+                while let Some(flag) = flags.next() {
+                    match flag {
+                        b'i' | b'v' | b'0' => continue,
+                        b'C' | b'u' | b'a' if flags.len() == 0 => {
+                            words.next();
+                        }
+                        b'S' if flags.len() > 0 => return is_dart(flags.as_slice()),
+                        _ => {}
+                    }
+                    break;
+                }
+            }
             _ => {
-                if let Some(command) = word
-                    .strip_prefix(b"-S")
-                    .or_else(|| word.strip_prefix(b"--split-string="))
-                {
+                if let Some(command) = word.strip_prefix(b"--split-string=") {
                     return is_dart(command);
                 }
-                if word.starts_with(b"-u")
-                    || word.starts_with(b"-C")
-                    || word.starts_with(b"--unset=")
+                if word.starts_with(b"--unset=")
                     || word.starts_with(b"--chdir=")
                     || word.starts_with(b"--argv0=")
                     || (!word.starts_with(b"-") && word.contains(&b'='))
@@ -1174,6 +1185,12 @@ mod dart_smoke {
                 Some("python"),
             ),
             ("#!/usr/bin/env -S -C./packages/python dart", Some("dart")),
+            (
+                "#!/usr/bin/env -S -iC./packages/dart python3",
+                Some("python"),
+            ),
+            ("#!/usr/bin/env -S -iC ./packages/python dart", Some("dart")),
+            ("#!/usr/bin/env -S -iuFOO dart", Some("dart")),
             ("#!/usr/bin/env -S MODE=dart dartboard", None),
             ("#!/bin/sh /dart-task", Some("bash")),
             ("#!/usr/bin/env dartboard", None),

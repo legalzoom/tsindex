@@ -758,6 +758,12 @@ pub fn run_orchestrator(paths: DaemonPaths, require_activation: bool) -> Result<
     let mut endpoint = Some(bind_endpoint(&paths, inherited)?);
     let (wake_reader, wake_writer) = UnixStream::pair()?;
     let _signal_guard = SignalGuard::install(wake_writer.try_clone()?)?;
+    // Open the icon's lifetime pipe before counting available descriptors.
+    #[cfg(target_os = "macos")]
+    let _menu_bar_lifetime = super::menu_bar::start().unwrap_or_else(|error| {
+        eprintln!("tsindex daemon could not start its menu bar icon: {error:#}");
+        None
+    });
     // launchd cleans its job process group on death. Managed macOS workers
     // must stay in that group so they retain this last-resort containment.
     let worker_groups = !(cfg!(target_os = "macos") && managed);

@@ -97,7 +97,7 @@ surrounding whitespace, and trailing spaces are normalized.
 | serde | 1.0.228 | MIT OR Apache-2.0 | [8](#license-text-8), [9](#license-text-9) |
 | serde_core | 1.0.228 | MIT OR Apache-2.0 | [8](#license-text-8), [9](#license-text-9) |
 | serde_derive | 1.0.228 | MIT OR Apache-2.0 | [8](#license-text-8), [9](#license-text-9) |
-| serde_json | 1.0.149 | MIT OR Apache-2.0 | [8](#license-text-8), [9](#license-text-9) |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | [8](#license-text-8), [9](#license-text-9) |
 | serde_spanned | 0.6.9 | MIT OR Apache-2.0 | [6](#license-text-6), [7](#license-text-7) |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | [11](#license-text-11), [51](#license-text-51) |
 | shlex | 1.3.0 | MIT OR Apache-2.0 | [52](#license-text-52), [53](#license-text-53) |
@@ -792,7 +792,7 @@ SOFTWARE.
 - [serde 1.0.228](https://docs.rs/crate/serde/1.0.228/source/LICENSE-APACHE)
 - [serde_core 1.0.228](https://docs.rs/crate/serde_core/1.0.228/source/LICENSE-APACHE)
 - [serde_derive 1.0.228](https://docs.rs/crate/serde_derive/1.0.228/source/LICENSE-APACHE)
-- [serde_json 1.0.149](https://docs.rs/crate/serde_json/1.0.149/source/LICENSE-APACHE)
+- [serde_json 1.0.157](https://docs.rs/crate/serde_json/1.0.157/source/LICENSE-APACHE)
 - [syn 2.0.117](https://docs.rs/crate/syn/2.0.117/source/LICENSE-APACHE)
 - [unicode-ident 1.0.24](https://docs.rs/crate/unicode-ident/1.0.24/source/LICENSE-APACHE)
 - [utf8parse 0.2.2](https://docs.rs/crate/utf8parse/0.2.2/source/LICENSE-APACHE)
@@ -995,7 +995,7 @@ END OF TERMS AND CONDITIONS
 - [serde 1.0.228](https://docs.rs/crate/serde/1.0.228/source/LICENSE-MIT)
 - [serde_core 1.0.228](https://docs.rs/crate/serde_core/1.0.228/source/LICENSE-MIT)
 - [serde_derive 1.0.228](https://docs.rs/crate/serde_derive/1.0.228/source/LICENSE-MIT)
-- [serde_json 1.0.149](https://docs.rs/crate/serde_json/1.0.149/source/LICENSE-MIT)
+- [serde_json 1.0.157](https://docs.rs/crate/serde_json/1.0.157/source/LICENSE-MIT)
 - [syn 2.0.117](https://docs.rs/crate/syn/2.0.117/source/LICENSE-MIT)
 - [unicode-ident 1.0.24](https://docs.rs/crate/unicode-ident/1.0.24/source/LICENSE-MIT)
 - [wasi 0.11.1+wasi-snapshot-preview1](https://docs.rs/crate/wasi/0.11.1+wasi-snapshot-preview1/source/LICENSE-MIT)

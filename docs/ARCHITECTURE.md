@@ -21,6 +21,19 @@ separate indexes or source-discovery rules.
   the warm index pool (`runtime.rs`), the stdio proxy (`proxy.rs`), and service
   management (`service.rs`) for macOS `launchd` and Linux `systemd --user`.
 
+## Dart symbol ranges
+
+The `symbols` table stores the span used for qualification and nesting. Two
+Dart constructs need additional coordinates. A primary constructor can have
+a separate `this` member. Its body owns local functions, while navigation
+points to the selector in the type header. Each binding in a shared declaration
+owns its initializer, while source retrieval needs the full statement.
+
+The optional `dart_ranges` table stores these coordinates by symbol ID.
+Deleting a symbol removes its extra coordinates. A read joins only visible
+symbols to their private or base coordinates using the signed ID. Catalogs
+without these constructs need no additional table.
+
 ## Checkout storage
 
 The primary catalog uses the existing materialized SQLite schema. A fresh

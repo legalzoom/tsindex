@@ -96,6 +96,62 @@ fn symbol(runtime: &Runtime, name: &str) -> Result<usize> {
 }
 
 #[test]
+fn dart_symbol_ranges_follow_the_visible_checkout_source() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.config.languages.include.push("dart".into());
+    let shared = "class Person.named(final int id) {\n  this { print(id); }\n}\n";
+    for root in [&fixture.main, &fixture.alpha] {
+        fs::write(root.join("person.dart"), shared)?;
+    }
+    let main = Runtime::new(
+        fixture.main.clone(),
+        db_path(&fixture.main),
+        fixture.config.clone(),
+        vec![],
+    );
+    main.build(true, None)?;
+    let checkout = fixture.runtime(&fixture.alpha)?;
+    assert!(storage_stats(&checkout.db_path)?.base_path.is_some());
+    let check = |row: usize, body: &str| -> Result<()> {
+        let result = checkout.get_symbol(serde_json::from_value(serde_json::json!({
+            "name":"named", "include_body":true
+        }))?)?;
+        assert_eq!(result.total, 1);
+        assert_eq!(result.matches[0].range.start.0 + 1, row);
+        assert_eq!(result.matches[0].body.as_deref(), Some(body));
+        Ok(())
+    };
+    check(1, "  this { print(id); }")?;
+    let path = fixture.alpha.join("person.dart");
+    fs::write(
+        &path,
+        format!("\n{}", shared.replace("print(id)", "print(id + 1)")),
+    )?;
+    checkout.build(true, None)?;
+    check(2, "  this { print(id + 1); }")?;
+    fs::write(path, shared)?;
+    checkout.build(true, None)?;
+    check(1, "  this { print(id); }")
+}
+
+#[test]
+fn indexes_from_before_dart_remain_readable() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let main = Runtime::new(
+        fixture.main.clone(),
+        db_path(&fixture.main),
+        fixture.config.clone(),
+        vec![],
+    );
+    rusqlite::Connection::open(&main.db_path)?.execute_batch("DROP TABLE IF EXISTS dart_ranges")?;
+    assert_eq!(symbol(&main, "shared")?, 1);
+    let checkout = fixture.runtime(&fixture.alpha)?;
+    assert!(storage_stats(&checkout.db_path)?.base_path.is_some());
+    assert_eq!(symbol(&checkout, "shared")?, 1);
+    Ok(())
+}
+
+#[test]
 fn two_checkouts_share_one_base_and_store_only_changed_extractions() -> Result<()> {
     let fixture = Fixture::new()?;
     fs::write(

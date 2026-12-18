@@ -854,7 +854,8 @@ class Concrete implements Redirecting {
         let selector = match (name, kind) {
             ("_", "method") => Some("_"),
             ("Explicit", "method") => Some("new"),
-            ("Score" | "Positional", "method") => Some("("),
+            ("Score" | "Positional" | "Point" | "Checked" | "User", "method") => Some("("),
+            ("fromId", "method") => Some("fromId"),
             _ => None,
         };
         if let Some(selector) = selector {
@@ -1040,6 +1041,108 @@ class Concrete implements Redirecting {
             .any(|reference| reference.context == "identifier"),
         "getter body should contain a value reference: {refs:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn dart_primary_constructor_navigates_to_header_and_edits_only_this() -> Result<()> {
+    let source =
+        "class Person.named(final int id) {\n  int get value => id;\n  this { print(id); }\n}\n";
+    let (dir, runtime) = fixture(&["dart"], &[("person.dart", source)])?;
+    let mut args = symbol_args("named");
+    args.include_body = true;
+    let result = runtime.get_symbol(args)?;
+    let ctor = &result.matches[0];
+    assert_eq!(ctor.qualified.as_deref(), Some("Person.named"));
+    assert_eq!(
+        serde_json::to_value(&ctor.range)?,
+        serde_json::json!([1, 13, 1, 18])
+    );
+    assert_eq!(ctor.body.as_deref(), Some("  this { print(id); }"));
+    let outline = runtime.list_file_outline(serde_json::from_value(serde_json::json!({
+        "file": "person.dart", "depth": 2, "include_bodies_for": ["named"]
+    }))?)?;
+    let named = outline.symbols[0]
+        .children
+        .iter()
+        .find(|s| s.name == "named")
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&named.range)?,
+        serde_json::json!([1, 13, 1, 18])
+    );
+    assert_eq!(named.body, ctor.body);
+    for (row, col, name) in [
+        (1, 13, "named"),
+        (1, 28, "id"),
+        (2, 11, "value"),
+        (3, 10, "named"),
+    ] {
+        let hit = runtime.enclosing_symbol(serde_json::from_value(serde_json::json!({
+            "file":"person.dart", "row":row, "col":col, "depth":2, "include_body":true
+        }))?)?;
+        assert_eq!(
+            hit.matches
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Person", name]
+        );
+        if name == "named" {
+            assert_eq!(hit.matches[1].body, ctor.body);
+        }
+    }
+    let edited = runtime.replace_symbol(serde_json::from_value(serde_json::json!({
+        "file":"person.dart", "name":"named", "row":1, "new_body":"  this { print(id + 1); }"
+    }))?)?;
+    assert_eq!(
+        serde_json::to_value(edited.old_range)?,
+        serde_json::json!([1, 13, 1, 18])
+    );
+    assert_eq!(
+        serde_json::to_value(edited.new_range)?,
+        serde_json::json!([1, 13, 1, 18])
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("person.dart"))?,
+        source.replace("print(id)", "print(id + 1)")
+    );
+    Ok(())
+}
+
+#[test]
+fn dart_shared_bindings_retrieve_the_statement_and_inherit_docs() -> Result<()> {
+    let statement = "final\n  first = 1,\n  /// The second value.\n  second = 2,\n  third = 3;";
+    let source = format!("/// Shared documentation.\n{statement}\n");
+    let (dir, runtime) = fixture(&["dart"], &[("values.dart", &source)])?;
+    for (name, row, doc) in [
+        ("first", 3, "Shared documentation."),
+        ("second", 5, "The second value."),
+        ("third", 6, "Shared documentation."),
+    ] {
+        let mut args = symbol_args(name);
+        args.include_body = true;
+        let result = runtime.get_symbol(args)?;
+        let binding = &result.matches[0];
+        assert_eq!(binding.body.as_deref(), Some(statement));
+        assert_eq!(binding.docstring.as_deref(), Some(doc));
+        assert_eq!(binding.range.start.0 + 1, row);
+        let hit = runtime.enclosing_symbol(serde_json::from_value(serde_json::json!({
+            "file":"values.dart", "row": row, "include_body":true
+        }))?)?;
+        assert_eq!(hit.matches[0].name, name);
+        assert_eq!(hit.matches[0].body, binding.body);
+    }
+    let outline = runtime.list_file_outline(serde_json::from_value(serde_json::json!({
+        "file":"values.dart", "include_bodies_for":["third"]
+    }))?)?;
+    assert_eq!(outline.symbols[2].body.as_deref(), Some(statement));
+
+    fs::write(dir.path().join("values.dart"), format!("\n{source}"))?;
+    let mut args = symbol_args("third");
+    args.include_body = true;
+    let result = runtime.get_symbol(args)?;
+    assert_eq!(result.matches[0].body.as_deref(), Some(statement));
     Ok(())
 }
 

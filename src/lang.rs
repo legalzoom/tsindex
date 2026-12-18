@@ -261,7 +261,10 @@ fn dart_shebang(line: &[u8]) -> bool {
     if !executable(launcher).eq_ignore_ascii_case(b"env") {
         return is_dart(launcher);
     }
-    while let Some(word) = words.next() {
+    // An attached split string can itself start with options, e.g.
+    // `-S-C./packages/dart python3`. Reprocess that suffix as an env word.
+    let mut pending = None;
+    while let Some(word) = pending.take().or_else(|| words.next()) {
         match word {
             b"--split-string" | b"--ignore-environment" => {}
             // Options that consume the following token must skip it even
@@ -280,15 +283,16 @@ fn dart_shebang(line: &[u8]) -> bool {
                         b'C' | b'u' | b'a' if flags.len() == 0 => {
                             words.next();
                         }
-                        b'S' if flags.len() > 0 => return is_dart(flags.as_slice()),
+                        b'S' if flags.len() > 0 => pending = Some(flags.as_slice()),
                         _ => {}
                     }
                     break;
                 }
             }
             _ => {
-                if let Some(command) = word.strip_prefix(b"--split-string=") {
-                    return is_dart(command);
+                if let Some(first) = word.strip_prefix(b"--split-string=") {
+                    pending = Some(first);
+                    continue;
                 }
                 if word.starts_with(b"--unset=")
                     || word.starts_with(b"--chdir=")
@@ -392,10 +396,16 @@ fn dart_primary_constructor_body<'tree>(owner: Node<'tree>) -> Option<Node<'tree
     None
 }
 
+pub(crate) struct DartConstructor<'tree> {
+    pub name: Node<'tree>,
+    pub range: Node<'tree>,
+    pub selector: Option<Node<'tree>>,
+}
+
 pub(crate) fn dart_constructor<'tree>(
     signature: Node<'tree>,
     declaration: Node<'tree>,
-) -> Option<(Node<'tree>, Node<'tree>)> {
+) -> Option<DartConstructor<'tree>> {
     let mut cursor = signature.walk();
     let in_header = matches!(
         signature.kind(),
@@ -410,7 +420,11 @@ pub(crate) fn dart_constructor<'tree>(
         // The grammar also gives some untyped methods this signature shape.
         // Keep names written in the member, even when it cannot have a
         // constructor. An explicit C.new uses C's occurrence in the member.
-        return Some((name, declaration));
+        return Some(DartConstructor {
+            name,
+            range: declaration,
+            selector: None,
+        });
     }
 
     let mut owner = signature.parent()?;
@@ -441,22 +455,25 @@ pub(crate) fn dart_constructor<'tree>(
         Some(node) if node.kind() == "extension_type_name" => dart_type_name(node)?,
         node => node?,
     };
-    let range = if in_header {
-        if let Some(body) = dart_primary_constructor_body(owner) {
-            body
-        } else {
-            // A header constructor shares its header with the type and its
-            // declaring parameters. Keep the navigation position on its selector
-            // (or opening parenthesis) so induced fields remain type members.
-            let parameters = signature
-                .child_by_field_name("parameters")
-                .unwrap_or(signature);
-            suffix.or_else(|| parameters.child(0))?
-        }
-    } else {
-        declaration
-    };
-    Some((name, range))
+    if !in_header {
+        return Some(DartConstructor {
+            name,
+            range: declaration,
+            selector: None,
+        });
+    }
+    // The selector and a separate `this` member are disjoint. Never span
+    // the intervening fields or methods just to include both locations.
+    let parameters = signature
+        .child_by_field_name("parameters")
+        .unwrap_or(signature);
+    let selector = suffix.or_else(|| parameters.child(0))?;
+    let body = dart_primary_constructor_body(owner);
+    Some(DartConstructor {
+        name,
+        range: body.unwrap_or(selector),
+        selector: body.map(|_| selector),
+    })
 }
 
 pub fn all_languages() -> Vec<LanguageSpec> {
@@ -1185,6 +1202,11 @@ mod dart_smoke {
                 Some("python"),
             ),
             ("#!/usr/bin/env -S -C./packages/python dart", Some("dart")),
+            ("#!/usr/bin/env -S-C./packages/dart python3", Some("python")),
+            (
+                "#!/usr/bin/env --split-string=-C./python dart",
+                Some("dart"),
+            ),
             (
                 "#!/usr/bin/env -S -iC./packages/dart python3",
                 Some("python"),
